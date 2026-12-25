@@ -87,6 +87,24 @@ pub struct AutoHighlightSpan {
     pub reason: String,
 }
 
+/// A user-created highlight categorization (study topic) that holds multiple research questions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HighlightCategory {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_highlight_cat_color")]
+    pub color_hex: String,
+    #[serde(default)]
+    pub questions: Vec<String>,
+    pub created_at: String,
+}
+
+fn default_highlight_cat_color() -> String {
+    "#D97706".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserHighlight {
     pub id: String,
@@ -94,8 +112,16 @@ pub struct UserHighlight {
     pub text: String,
     pub color: HighlightColor,
     pub note: String,
+    #[serde(default)]
+    pub category_id: Option<String>,
     pub question_context: Option<String>,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FullTextSection {
+    pub heading: String,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +140,10 @@ pub struct JournalArticle {
     pub oa_source_note: Option<String>,
     pub abstract_text: String,
     pub full_text_excerpt: Option<String>,
+    #[serde(default)]
+    pub full_text_sections: Vec<FullTextSection>,
+    #[serde(default)]
+    pub full_text_source: Option<String>,
     pub citation_count: u32,
     pub is_peer_reviewed: bool,
     pub credibility_score: u8,
@@ -128,6 +158,10 @@ pub struct JournalArticle {
     pub local_file_path: Option<String>,
 }
 
+fn default_citation_category() -> String {
+    "Primary Citations".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BookmarkRecord {
     pub journal_id: String,
@@ -135,6 +169,8 @@ pub struct BookmarkRecord {
     pub question_context: Option<String>,
     pub notes: String,
     pub tags: Vec<String>,
+    #[serde(default = "default_citation_category")]
+    pub citation_category: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,9 +318,29 @@ pub struct UnpaywallResolution {
 }
 
 #[derive(Debug, Clone)]
+pub struct FullTextFetchResult {
+    pub journal_id: String,
+    pub sections: Vec<FullTextSection>,
+    pub plain_text: String,
+    pub source_label: String,
+    pub success: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct ImportResult {
     pub imported_articles: Vec<JournalArticle>,
     pub warnings: Vec<String>,
+}
+
+pub fn default_bookmark_categories() -> Vec<String> {
+    vec![
+        "Primary Citations".to_string(),
+        "Theoretical Background".to_string(),
+        "Methodology & Tools".to_string(),
+        "Supporting Evidence".to_string(),
+        "To Read Later".to_string(),
+    ]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -292,7 +348,11 @@ pub struct WorkspaceState {
     pub projects: Vec<ProjectCategory>,
     pub project_links: Vec<ProjectJournalLink>,
     pub bookmarks: Vec<BookmarkRecord>,
+    #[serde(default = "default_bookmark_categories")]
+    pub bookmark_categories: Vec<String>,
     pub highlights: Vec<UserHighlight>,
+    #[serde(default)]
+    pub highlight_categories: Vec<HighlightCategory>,
     pub articles: HashMap<String, JournalArticle>,
     pub search_history: Vec<SearchHistoryItem>,
     pub settings: AccessSettings,

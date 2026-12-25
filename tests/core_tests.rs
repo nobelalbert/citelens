@@ -4,7 +4,8 @@ use citelens::citations::{
     format_ris_citation, ProjectExportEntry,
 };
 use citelens::highlighter::{
-    compute_answer_highlights, extract_question_keywords, split_into_sentences,
+    analyze_question_context, compute_answer_highlights, extract_question_keywords,
+    split_into_sentences,
 };
 use citelens::importer::import_local_reference_files;
 use citelens::models::{
@@ -34,6 +35,8 @@ fn sample_article() -> JournalArticle {
         oa_source_note: None,
         abstract_text: "Background: Intermittent fasting has been proposed to improve metabolic outcomes. Methods: We conducted a 12-week randomized controlled trial (n = 140 adults). Results: Time-restricted intermittent fasting significantly improved insulin sensitivity by 24% compared to standard meal timing (p < 0.001) and reduced fasting glucose levels. Conclusion: These findings demonstrate that intermittent fasting enhances insulin sensitivity independently of total caloric restriction.".to_string(),
         full_text_excerpt: None,
+        full_text_sections: Vec::new(),
+        full_text_source: None,
         citation_count: 142,
         is_peer_reviewed: true,
         credibility_score: 94,
@@ -105,15 +108,69 @@ fn institutional_proxy_and_openurl_builders_work() {
 }
 
 #[test]
-fn storage_persists_bookmarks_projects_and_highlights() {
+fn storage_persists_bookmarks_projects_and_deduplicates_highlights() {
     let temp_dir = std::env::temp_dir().join(format!("citelens-test-{}", uuid::Uuid::new_v4()));
     let mut store = WorkspaceStore::open(&temp_dir);
     let art = sample_article();
 
-    let bookmarked = store.toggle_bookmark(&art, art.matched_question.clone());
+    // Bookmark categorization
+    store.add_bookmark_category("Chapter 2 Citations");
+    let bookmarked = store.toggle_bookmark_in_category(
+        &art,
+        art.matched_question.clone(),
+        Some("Chapter 2 Citations"),
+    );
     assert!(bookmarked);
     assert!(store.is_bookmarked(&art.id));
+    assert_eq!(
+        store.state.bookmarks[0].citation_category,
+        "Chapter 2 Citations"
+    );
 
+    // Highlight study categorization with multiple questions
+    let study_cat = store.create_highlight_category(
+        "Fasting & Metabolism Study".to_string(),
+        "Multi-question synthesis".to_string(),
+        "#0D9488".to_string(),
+        vec!["How does fasting impact insulin sensitivity?".to_string()],
+    );
+    store.add_question_to_highlight_category(
+        &study_cat.id,
+        "Does calorie restriction mediate the effect?",
+    );
+    let saved_cat = store
+        .state
+        .highlight_categories
+        .iter()
+        .find(|c| c.id == study_cat.id)
+        .unwrap();
+    assert_eq!(saved_cat.questions.len(), 2);
+
+    // Duplicate highlight bug fix: adding the exact same sentence twice MUST NOT create 2 entries!
+    let sentence =
+        "Time-restricted intermittent fasting significantly improved insulin sensitivity by 24%."
+            .to_string();
+    let hl1 = store.add_highlight_categorized(
+        &art,
+        sentence.clone(),
+        HighlightColor::Answer,
+        "Primary RCT effect size".to_string(),
+        Some(study_cat.id.clone()),
+        Some("How does fasting impact insulin sensitivity?".to_string()),
+    );
+    let hl2 = store.add_highlight_categorized(
+        &art,
+        sentence,
+        HighlightColor::Finding,
+        "Updated note".to_string(),
+        Some(study_cat.id.clone()),
+        Some("Does calorie restriction mediate the effect?".to_string()),
+    );
+    assert_eq!(hl1.id, hl2.id, "Duplicate highlight should update in place");
+    assert_eq!(store.highlights_for_journal(&art.id).len(), 1);
+    assert_eq!(store.highlights_for_journal(&art.id)[0].color, HighlightColor::Finding);
+
+    // Project create, rename, duplicate, delete
     let proj = store.create_project(
         "Metabolic Thesis".to_string(),
         "RCTs on fasting".to_string(),
@@ -121,22 +178,26 @@ fn storage_persists_bookmarks_projects_and_highlights() {
         vec!["Clinical Trials".to_string(), "Mechanisms".to_string()],
     );
     store.assign_journal_to_project(&proj.id, &art, Some("Clinical Trials"));
-
-    let hl = store.add_highlight(
-        &art,
-        "Time-restricted intermittent fasting significantly improved insulin sensitivity by 24%."
-            .to_string(),
-        HighlightColor::Answer,
-        "Primary RCT effect size".to_string(),
-        art.matched_question.clone(),
-    );
-    assert_eq!(hl.color, HighlightColor::Answer);
+    store.rename_project(&proj.id, "Metabolic Thesis v2".to_string(), None, None);
+    let dup = store.duplicate_project(&proj.id).unwrap();
+    assert_eq!(dup.name, "Metabolic Thesis v2 (Copy)");
+    store.delete_project(&dup.id);
 
     // Reload fresh from disk to verify atomic persistence
     let reloaded = WorkspaceStore::open(&temp_dir);
     assert!(reloaded.is_bookmarked(&art.id));
     assert_eq!(reloaded.highlights_for_journal(&art.id).len(), 1);
     assert!(reloaded.project_ids_for_journal(&art.id).contains(&proj.id));
+    assert_eq!(
+        reloaded
+            .state
+            .projects
+            .iter()
+            .find(|p| p.id == proj.id)
+            .unwrap()
+            .name,
+        "Metabolic Thesis v2"
+    );
 
     // Verify citations & project report export
     let apa = format_apa_citation(&art);
@@ -146,8 +207,14 @@ fn storage_persists_bookmarks_projects_and_highlights() {
     assert!(format_ris_citation(&art).contains("TY  - JOUR"));
 
     let hl_refs = reloaded.highlights_for_journal(&art.id);
+    let proj_ref = reloaded
+        .state
+        .projects
+        .iter()
+        .find(|p| p.id == proj.id)
+        .unwrap();
     let md = build_project_markdown_report(
-        &proj,
+        proj_ref,
         &[ProjectExportEntry {
             article: &art,
             sub_category: "Clinical Trials",
@@ -156,8 +223,8 @@ fn storage_persists_bookmarks_projects_and_highlights() {
             notes: Some("Core paper"),
         }],
     );
-    assert!(md.contains("# Metabolic Thesis"));
-    assert!(md.contains("Primary RCT effect size"));
+    assert!(md.contains("# Metabolic Thesis v2"));
+    assert!(md.contains("Updated note"));
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
@@ -204,35 +271,48 @@ fn importer_parses_bibtex_and_ris_files() {
 }
 
 #[test]
+fn indonesian_assembly_context_ignores_stopwords_and_meta_words() {
+    let ctx = analyze_question_context("definisi kerja assembly dan jenis-jenis nya");
+    assert!(ctx.core_terms.contains(&"assembly".to_string()));
+    assert!(!ctx.core_terms.contains(&"dan".to_string()));
+    assert!(!ctx.core_terms.contains(&"nya".to_string()));
+    assert!(!ctx.core_terms.contains(&"definisi".to_string()));
+    assert!(!ctx.expanded_domain_terms.is_empty());
+}
+
+#[test]
 #[ignore = "Requires live internet access to scholarly APIs"]
-fn live_federated_search_and_unpaywall_smoke_test() {
+fn live_indonesian_assembly_search_returns_manufacturing_not_corruption() {
     let settings = AccessSettings::default();
     let filters = citelens::models::SearchFilters::default();
     let resp = citelens::search::run_federated_scholarly_search(
-        "How does intermittent fasting affect insulin sensitivity in adults?",
+        "definisi kerja assembly dan jenis-jenis nya",
         &filters,
         &settings,
         &[],
     );
     println!(
-        "Live search returned {} results in {} ms; stats: {:?}",
+        "Live assembly search returned {} results in {} ms; focus: {:?}",
         resp.results.len(),
         resp.took_ms,
-        resp.source_stats
+        resp.extracted_keywords
     );
-    assert!(!resp.results.is_empty(), "Expected live scholarly results");
-    let with_highlights = resp
-        .results
-        .iter()
-        .filter(|a| !a.auto_highlights.is_empty())
-        .count();
-    println!("Results with auto-highlighted answers: {with_highlights}");
-    assert!(with_highlights > 0, "Expected at least one auto-highlighted answer");
-
-    if let Some(doi) = resp.results.iter().find_map(|a| a.doi.as_deref()) {
-        let res = citelens::access::resolve_legitimate_journal_access(doi, &settings);
-        println!("Unpaywall resolution for {doi}: {}", res.oa_status_label);
-        assert!(!res.oa_status_label.is_empty());
+    for (i, a) in resp.results.iter().take(5).enumerate() {
+        println!(
+            "  #{}: [{}] {} ({})",
+            i + 1,
+            a.relevance_score,
+            a.title,
+            a.journal_name
+        );
+    }
+    assert!(!resp.results.is_empty(), "Expected live assembly search results");
+    // Top results must NOT be about corruption!
+    for top in resp.results.iter().take(5) {
+        assert!(
+            !top.title.to_lowercase().contains("korupsi"),
+            "Irrelevant corruption paper should not appear in top results: {}",
+            top.title
+        );
     }
 }
-

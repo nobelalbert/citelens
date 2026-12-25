@@ -1,6 +1,7 @@
 use crate::access::{build_institutional_proxy_url, normalize_doi};
 use crate::highlighter::{
-    compute_answer_highlights, extract_question_keywords, strip_html_and_jats,
+    analyze_question_context, compute_answer_highlights, extract_question_keywords,
+    match_term_in_tokens, strip_html_and_jats, tokenize_text, QuestionContext,
 };
 use crate::models::{
     AccessSettings, AccessStatus, JournalArticle, JournalSource, SearchFilters, SearchResponse,
@@ -293,6 +294,8 @@ fn search_openalex(
             oa_source_note: Some(oa_note),
             abstract_text,
             full_text_excerpt: None,
+            full_text_sections: Vec::new(),
+            full_text_source: None,
             citation_count,
             is_peer_reviewed,
             credibility_score: cred_score,
@@ -462,6 +465,8 @@ fn search_crossref(
             oa_source_note: Some(oa_note),
             abstract_text,
             full_text_excerpt: None,
+            full_text_sections: Vec::new(),
+            full_text_source: None,
             citation_count,
             is_peer_reviewed: true,
             credibility_score: cred_score,
@@ -595,6 +600,8 @@ fn search_europe_pmc(client: &Client, query: &str) -> Result<Vec<JournalArticle>
                 .map(strip_html_and_jats)
                 .unwrap_or_default(),
             full_text_excerpt: None,
+            full_text_sections: Vec::new(),
+            full_text_source: None,
             citation_count,
             is_peer_reviewed: true,
             credibility_score: cred_score,
@@ -611,10 +618,25 @@ fn search_europe_pmc(client: &Client, query: &str) -> Result<Vec<JournalArticle>
     Ok(out)
 }
 
+fn build_arxiv_search_query(query: &str) -> String {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-'))
+        .filter(|w| w.len() >= 2)
+        .take(4)
+        .map(|w| format!("all:{}", urlencoding::encode(w)))
+        .collect();
+    if terms.is_empty() {
+        format!("all:{}", urlencoding::encode(query))
+    } else {
+        terms.join("+AND+")
+    }
+}
+
 fn search_arxiv(client: &Client, query: &str) -> Result<Vec<JournalArticle>, String> {
+    let arxiv_query = build_arxiv_search_query(query);
     let url = format!(
-        "https://export.arxiv.org/api/query?search_query=all:{}&start=0&max_results=8",
-        urlencoding::encode(query)
+        "https://export.arxiv.org/api/query?search_query={arxiv_query}&start=0&max_results=8"
     );
     let resp = client.get(&url).send().map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
@@ -713,6 +735,8 @@ fn search_arxiv(client: &Client, query: &str) -> Result<Vec<JournalArticle>, Str
             oa_source_note: Some("Open Access PDF via arXiv".to_string()),
             abstract_text,
             full_text_excerpt: None,
+            full_text_sections: Vec::new(),
+            full_text_source: None,
             citation_count: 0,
             is_peer_reviewed,
             credibility_score: cred_score,
@@ -825,6 +849,8 @@ fn search_elsevier_authorized(
                 .map(strip_html_and_jats)
                 .unwrap_or_default(),
             full_text_excerpt: None,
+            full_text_sections: Vec::new(),
+            full_text_source: None,
             citation_count: 0,
             is_peer_reviewed: true,
             credibility_score: cred_score,
@@ -941,6 +967,8 @@ fn search_springer_authorized(
                 .map(strip_html_and_jats)
                 .unwrap_or_default(),
             full_text_excerpt: None,
+            full_text_sections: Vec::new(),
+            full_text_source: None,
             citation_count: 0,
             is_peer_reviewed: true,
             credibility_score: cred_score,
@@ -975,6 +1003,10 @@ fn merge_articles(incoming: Vec<JournalArticle>) -> Vec<JournalArticle> {
             }
             if art.abstract_text.len() > existing.abstract_text.len() {
                 existing.abstract_text = art.abstract_text;
+            }
+            if existing.full_text_sections.is_empty() && !art.full_text_sections.is_empty() {
+                existing.full_text_sections = art.full_text_sections;
+                existing.full_text_source = art.full_text_source;
             }
             if existing.doi.is_none() {
                 existing.doi = art.doi;
@@ -1024,6 +1056,299 @@ fn merge_articles(incoming: Vec<JournalArticle>) -> Vec<JournalArticle> {
     by_key.into_values().collect()
 }
 
+fn count_term_hits(
+    terms: &[String],
+    padded: &str,
+    exact_set: &HashSet<String>,
+    stem_set: &HashSet<String>,
+) -> usize {
+    terms
+        .iter()
+        .filter(|t| match_term_in_tokens(t, padded, exact_set, stem_set).is_some())
+        .count()
+}
+
+fn count_phrase_hits(phrases: &[String], padded: &str) -> usize {
+    phrases
+        .iter()
+        .filter(|p| padded.contains(&format!(" {} ", p.to_lowercase())))
+        .count()
+}
+
+fn article_matches_local_context(art: &JournalArticle, ctx: &QuestionContext) -> bool {
+    let combined = format!(
+        "{} {} {}",
+        art.title,
+        art.concepts.join(" "),
+        art.abstract_text
+    );
+    let (padded, exact_set, stem_set) = tokenize_text(&combined);
+
+    let distinctive = if ctx.has_distinctive_core_terms() {
+        ctx.distinctive_core_terms()
+    } else {
+        Vec::new()
+    };
+
+    if !distinctive.is_empty() {
+        count_term_hits(&distinctive, &padded, &exact_set, &stem_set) > 0
+            || count_phrase_hits(&ctx.subject_phrases, &padded) > 0
+            || (!ctx.expanded_domain_terms.is_empty()
+                && count_term_hits(&ctx.expanded_domain_terms, &padded, &exact_set, &stem_set) >= 2)
+    } else {
+        count_term_hits(&ctx.core_terms, &padded, &exact_set, &stem_set) > 0
+            || count_term_hits(&ctx.expanded_domain_terms, &padded, &exact_set, &stem_set) > 0
+    }
+}
+
+fn score_and_filter_articles(
+    articles: Vec<JournalArticle>,
+    question: &str,
+    ctx: &QuestionContext,
+    filters: &SearchFilters,
+    settings: &AccessSettings,
+) -> Vec<JournalArticle> {
+    let has_distinctive = ctx.has_distinctive_core_terms();
+    let distinctive_terms: Vec<String> = if has_distinctive {
+        ctx.distinctive_core_terms()
+    } else {
+        Vec::new()
+    };
+    let broad_terms: Vec<String> = if has_distinctive {
+        ctx.broad_core_terms()
+    } else {
+        ctx.core_terms.clone()
+    };
+    let has_domain_expansions = !ctx.expanded_domain_terms.is_empty();
+    let has_any_query_terms = !ctx.core_terms.is_empty() || has_domain_expansions;
+
+    struct ScoredArticle {
+        article: JournalArticle,
+        tier: u8,
+        title_distinctive_hits: usize,
+        any_signal_hits: usize,
+    }
+
+    let mut scored: Vec<ScoredArticle> = Vec::with_capacity(articles.len());
+
+    for mut art in articles {
+        let body_text = if !art.abstract_text.is_empty() {
+            art.abstract_text.as_str()
+        } else {
+            art.full_text_excerpt.as_deref().unwrap_or("")
+        };
+        let (highlights, answer_score) = compute_answer_highlights(question, body_text, 2);
+
+        let concepts_joined = art.concepts.join(" ");
+        let combined_text = format!("{} {} {}", art.title, concepts_joined, body_text);
+
+        let (title_pad, title_exact, title_stem) = tokenize_text(&art.title);
+        let (comb_pad, comb_exact, comb_stem) = tokenize_text(&combined_text);
+
+        let title_distinctive_hits =
+            count_term_hits(&distinctive_terms, &title_pad, &title_exact, &title_stem);
+        let any_distinctive_hits =
+            count_term_hits(&distinctive_terms, &comb_pad, &comb_exact, &comb_stem);
+
+        let title_broad_hits = count_term_hits(&broad_terms, &title_pad, &title_exact, &title_stem);
+        let any_broad_hits = count_term_hits(&broad_terms, &comb_pad, &comb_exact, &comb_stem);
+
+        let title_phrase_hits = count_phrase_hits(&ctx.subject_phrases, &title_pad);
+        let any_phrase_hits = count_phrase_hits(&ctx.subject_phrases, &comb_pad);
+
+        let title_domain_hits = count_term_hits(
+            &ctx.expanded_domain_terms,
+            &title_pad,
+            &title_exact,
+            &title_stem,
+        );
+        let any_domain_hits = count_term_hits(
+            &ctx.expanded_domain_terms,
+            &comb_pad,
+            &comb_exact,
+            &comb_stem,
+        );
+
+        // Strict Core-Subject Relevance Gating Tier:
+        // Tier 2 = matches core subject AND domain context (highest confidence)
+        // Tier 1 = matches core subject without extra domain alignment
+        // Tier 0 = fails core-subject gate (0 distinctive core terms, 0 phrases, <2 domain terms)
+        let tier: u8 = if !has_any_query_terms {
+            2
+        } else if has_distinctive {
+            let core_matched = any_distinctive_hits >= 1
+                || any_phrase_hits >= 1
+                || (has_domain_expansions && any_domain_hits >= 2);
+
+            if !core_matched {
+                0
+            } else if has_domain_expansions {
+                let domain_aligned =
+                    any_domain_hits >= 1 || any_phrase_hits >= 1 || any_broad_hits >= 1;
+                if domain_aligned { 2 } else { 1 }
+            } else if any_distinctive_hits >= 2
+                || any_phrase_hits >= 1
+                || (distinctive_terms.len() == 1 && any_distinctive_hits >= 1)
+            {
+                2
+            } else {
+                1
+            }
+        } else if any_phrase_hits >= 1 || any_broad_hits >= 2 || any_domain_hits >= 1 {
+            2
+        } else if any_broad_hits >= 1 {
+            1
+        } else {
+            0
+        };
+
+        let core_score: f32 = if has_distinctive {
+            let denom = distinctive_terms.len().max(1) as f32;
+            let dist_title = (title_distinctive_hits as f32 / denom) * 34.0;
+            let dist_any = (any_distinctive_hits as f32 / denom) * 18.0;
+            let broad_modest = if tier >= 1 {
+                (title_broad_hits as f32 * 4.0 + any_broad_hits as f32 * 2.0).min(8.0)
+            } else {
+                (any_broad_hits as f32 * 2.0).min(4.0)
+            };
+            dist_title + dist_any + broad_modest
+        } else if !broad_terms.is_empty() {
+            let denom = broad_terms.len() as f32;
+            (title_broad_hits as f32 / denom) * 30.0 + (any_broad_hits as f32 / denom) * 18.0
+        } else {
+            20.0
+        };
+
+        let phrase_bonus = (title_phrase_hits as f32 * 16.0
+            + any_phrase_hits.saturating_sub(title_phrase_hits) as f32 * 9.0)
+            .min(22.0);
+
+        let domain_bonus = if has_domain_expansions {
+            (title_domain_hits as f32 * 8.0
+                + any_domain_hits.saturating_sub(title_domain_hits) as f32 * 4.5)
+                .min(20.0)
+        } else {
+            0.0
+        };
+
+        let highlight_bonus = answer_score as f32 * 0.28;
+        let abstract_bonus = if body_text.len() > 80 { 6.0 } else { 0.0 };
+        let cred_bonus = art.credibility_score as f32 * 0.10;
+
+        let tier_adjustment: f32 = match tier {
+            2 => 0.0,
+            1 => {
+                if has_domain_expansions {
+                    -26.0
+                } else {
+                    -8.0
+                }
+            }
+            _ => -45.0,
+        };
+
+        let raw_relevance = core_score
+            + phrase_bonus
+            + domain_bonus
+            + highlight_bonus
+            + abstract_bonus
+            + cred_bonus
+            + tier_adjustment;
+
+        let relevance = if tier == 0 && has_any_query_terms {
+            raw_relevance.round().clamp(0.0, 15.0) as u8
+        } else {
+            raw_relevance.round().clamp(0.0, 100.0) as u8
+        };
+
+        if art.oa_status == AccessStatus::Subscription
+            && build_institutional_proxy_url(art.url.as_deref(), art.doi.as_deref(), settings)
+                .is_some()
+        {
+            art.oa_status = AccessStatus::InstitutionalProxy;
+        }
+
+        art.auto_highlights = highlights;
+        art.relevance_score = relevance;
+        art.matched_question = Some(question.to_string());
+
+        let any_signal_hits =
+            any_distinctive_hits + any_broad_hits + any_phrase_hits + any_domain_hits;
+        scored.push(ScoredArticle {
+            article: art,
+            tier,
+            title_distinctive_hits,
+            any_signal_hits,
+        });
+    }
+
+    if has_any_query_terms {
+        let tier2_count = scored.iter().filter(|s| s.tier == 2).count();
+        let passing_count = scored.iter().filter(|s| s.tier >= 1).count();
+
+        if passing_count > 0 {
+            // Strictly filter out Tier 0 articles (0 distinctive core matches) whenever
+            // genuine core-subject matches exist.
+            scored.retain(|s| s.tier >= 1);
+
+            // When domain context was expanded (e.g. "kerja assembly" -> manufacturing/mechanical)
+            // and we already have strong domain-aligned Tier 2 hits, filter out off-domain Tier 1 hits
+            // (e.g. unrelated genome assembly papers).
+            if has_domain_expansions && tier2_count >= 8 {
+                scored.retain(|s| s.tier == 2);
+            }
+        } else {
+            // Even if no article passed Tier 1+, never keep completely unrelated 0-hit articles.
+            scored.retain(|s| s.any_signal_hits > 0);
+        }
+    }
+
+    match filters.sort_by {
+        SortBy::Citations => {
+            scored.sort_by(|a, b| {
+                b.article
+                    .citation_count
+                    .cmp(&a.article.citation_count)
+                    .then_with(|| b.tier.cmp(&a.tier))
+            });
+        }
+        SortBy::Newest => {
+            scored.sort_by(|a, b| {
+                b.article
+                    .year
+                    .unwrap_or(0)
+                    .cmp(&a.article.year.unwrap_or(0))
+                    .then_with(|| b.tier.cmp(&a.tier))
+            });
+        }
+        SortBy::Relevance => {
+            scored.sort_by(|a, b| {
+                let a_hl: u16 = if a.article.auto_highlights.is_empty() {
+                    0
+                } else {
+                    10
+                };
+                let b_hl: u16 = if b.article.auto_highlights.is_empty() {
+                    0
+                } else {
+                    10
+                };
+                b.tier
+                    .cmp(&a.tier)
+                    .then_with(|| {
+                        (b.article.relevance_score as u16 + b_hl)
+                            .cmp(&(a.article.relevance_score as u16 + a_hl))
+                    })
+                    .then_with(|| b.title_distinctive_hits.cmp(&a.title_distinctive_hits))
+                    .then_with(|| b.article.citation_count.cmp(&a.article.citation_count))
+            });
+        }
+    }
+
+    scored.truncate(30);
+    scored.into_iter().map(|s| s.article).collect()
+}
+
 pub fn run_federated_scholarly_search(
     question: &str,
     filters: &SearchFilters,
@@ -1032,15 +1357,20 @@ pub fn run_federated_scholarly_search(
 ) -> SearchResponse {
     let started = Instant::now();
     let trimmed_q = question.trim();
-    let extracted_keywords = extract_question_keywords(trimmed_q);
-    let query_string = if extracted_keywords.is_empty() {
+    let ctx = analyze_question_context(trimmed_q);
+    let extracted_keywords = if !ctx.core_terms.is_empty() {
+        ctx.core_terms.clone()
+    } else {
+        extract_question_keywords(trimmed_q)
+    };
+    let query_string = if ctx.search_query.is_empty() {
         trimmed_q.to_string()
     } else {
-        extracted_keywords.join(" ")
+        ctx.search_query.clone()
     };
 
     let enabled: HashSet<JournalSource> = settings.enabled_sources.iter().copied().collect();
-    let mut source_stats = Vec::new();
+    let mut source_stats: Vec<SourceFetchStat> = Vec::new();
     let mut combined = Vec::new();
 
     // Run all scholarly API queries in parallel OS threads for maximum speed!
@@ -1054,6 +1384,17 @@ pub fn run_federated_scholarly_search(
                     let res = build_client().and_then(|c| search_openalex(&c, &q, settings));
                     (JournalSource::OpenAlex, res)
                 }));
+
+                // When the user asked in Indonesian/bilingual with English domain expansions,
+                // also query OpenAlex with the clean native subject phrase (no stopwords/meta-words)
+                // in parallel so relevant Indonesian papers can surface alongside international ones.
+                if let Some(native_q) = ctx.bilingual_native_query.clone() {
+                    handles.push(scope.spawn(move || {
+                        let res =
+                            build_client().and_then(|c| search_openalex(&c, &native_q, settings));
+                        (JournalSource::OpenAlex, res)
+                    }));
+                }
             }
             if enabled.contains(&JournalSource::Crossref) {
                 let q = query_string.clone();
@@ -1102,39 +1443,41 @@ pub fn run_federated_scholarly_search(
     for (src, outcome) in results_by_source {
         match outcome {
             Ok(items) => {
-                source_stats.push(SourceFetchStat {
-                    source: src,
-                    count: items.len(),
-                    ok: true,
-                    message: None,
-                });
+                if let Some(existing) = source_stats.iter_mut().find(|s| s.source == src) {
+                    existing.count += items.len();
+                    existing.ok = true;
+                } else {
+                    source_stats.push(SourceFetchStat {
+                        source: src,
+                        count: items.len(),
+                        ok: true,
+                        message: None,
+                    });
+                }
                 combined.extend(items);
             }
             Err(err) => {
-                source_stats.push(SourceFetchStat {
-                    source: src,
-                    count: 0,
-                    ok: false,
-                    message: Some(err),
-                });
+                if !source_stats.iter().any(|s| s.source == src && s.ok) {
+                    if let Some(existing) = source_stats.iter_mut().find(|s| s.source == src) {
+                        existing.message = Some(err);
+                    } else {
+                        source_stats.push(SourceFetchStat {
+                            source: src,
+                            count: 0,
+                            ok: false,
+                            message: Some(err),
+                        });
+                    }
+                }
             }
         }
     }
 
     // Include matching locally imported subscribed PDFs / BibTeX / RIS papers
-    if !local_articles.is_empty() && !extracted_keywords.is_empty() {
+    if !local_articles.is_empty() && (!ctx.core_terms.is_empty() || !ctx.expanded_domain_terms.is_empty()) {
         let matched_local: Vec<JournalArticle> = local_articles
             .iter()
-            .filter(|a| {
-                let hay = format!(
-                    "{} {} {}",
-                    a.title,
-                    a.abstract_text,
-                    a.concepts.join(" ")
-                )
-                .to_lowercase();
-                extracted_keywords.iter().any(|kw| hay.contains(kw))
-            })
+            .filter(|a| article_matches_local_context(a, &ctx))
             .cloned()
             .collect();
         if !matched_local.is_empty() {
@@ -1165,60 +1508,117 @@ pub fn run_federated_scholarly_search(
         });
     }
 
-    // Compute Answer Highlights + Relevance Score for every journal
-    for art in &mut merged {
-        let text = if !art.abstract_text.is_empty() {
-            art.abstract_text.as_str()
-        } else {
-            art.full_text_excerpt.as_deref().unwrap_or("")
-        };
-        let (highlights, answer_score) = compute_answer_highlights(trimmed_q, text, 2);
-
-        let title_lower = art.title.to_lowercase();
-        let title_hits = extracted_keywords
-            .iter()
-            .filter(|kw| title_lower.contains(kw.as_str()))
-            .count();
-        let title_score = if !extracted_keywords.is_empty() {
-            (title_hits as f32 / extracted_keywords.len() as f32) * 45.0
-        } else {
-            20.0
-        };
-        let abstract_bonus = if text.len() > 80 { 15.0 } else { 0.0 };
-        let cred_bonus = art.credibility_score as f32 * 0.2;
-        let relevance = (title_score + answer_score as f32 * 0.45 + abstract_bonus + cred_bonus)
-            .round()
-            .clamp(0.0, 100.0) as u8;
-
-        if art.oa_status == AccessStatus::Subscription
-            && build_institutional_proxy_url(art.url.as_deref(), art.doi.as_deref(), settings)
-                .is_some()
-        {
-            art.oa_status = AccessStatus::InstitutionalProxy;
-        }
-
-        art.auto_highlights = highlights;
-        art.relevance_score = relevance;
-        art.matched_question = Some(trimmed_q.to_string());
-    }
-
-    match filters.sort_by {
-        SortBy::Citations => merged.sort_by(|a, b| b.citation_count.cmp(&a.citation_count)),
-        SortBy::Newest => merged.sort_by(|a, b| b.year.unwrap_or(0).cmp(&a.year.unwrap_or(0))),
-        SortBy::Relevance => merged.sort_by(|a, b| {
-            let a_boost: u16 = if a.auto_highlights.is_empty() { 0 } else { 12 };
-            let b_boost: u16 = if b.auto_highlights.is_empty() { 0 } else { 12 };
-            (b.relevance_score as u16 + b_boost).cmp(&(a.relevance_score as u16 + a_boost))
-        }),
-    }
-
-    merged.truncate(30);
+    let ranked = score_and_filter_articles(merged, trimmed_q, &ctx, filters, settings);
 
     SearchResponse {
         question: trimmed_q.to_string(),
         extracted_keywords,
-        results: merged,
+        results: ranked,
         source_stats,
         took_ms: started.elapsed().as_millis(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_article(id: &str, title: &str, abstract_text: &str, concepts: &[&str]) -> JournalArticle {
+        JournalArticle {
+            id: id.to_string(),
+            title: title.to_string(),
+            authors: vec!["Test Author".to_string()],
+            journal_name: "Test Journal".to_string(),
+            publisher: None,
+            year: Some(2024),
+            published_date: None,
+            doi: None,
+            url: None,
+            pdf_url: None,
+            oa_status: AccessStatus::OpenAccess,
+            oa_source_note: None,
+            abstract_text: abstract_text.to_string(),
+            full_text_excerpt: None,
+            full_text_sections: Vec::new(),
+            full_text_source: None,
+            citation_count: 15,
+            is_peer_reviewed: true,
+            credibility_score: 80,
+            credibility_badges: vec!["Peer-Reviewed".to_string()],
+            sources: vec![JournalSource::OpenAlex],
+            concepts: concepts.iter().map(|s| s.to_string()).collect(),
+            auto_highlights: Vec::new(),
+            relevance_score: 0,
+            matched_question: None,
+            local_file_path: None,
+        }
+    }
+
+    #[test]
+    fn filters_corruption_and_hr_papers_and_ranks_mechanical_assembly_first() {
+        let q = "definisi kerja assembly dan jenis-jenis nya";
+        let ctx = analyze_question_context(q);
+        let filters = SearchFilters::default();
+        let settings = AccessSettings::default();
+
+        let candidates = vec![
+            make_article(
+                "bad-corruption",
+                "Ragam Korupsi dari Berbagai Definisi: Analisis Jenis dan Bentuknya",
+                "Artikel ini membahas definisi korupsi dan jenis-jenisnya di sektor publik secara menyeluruh.",
+                &["Law", "Corruption"],
+            ),
+            make_article(
+                "bad-hr",
+                "Pengaruh Lingkungan Kerja Terhadap Motivasi dan Kinerja Karyawan",
+                "Lingkungan kerja yang baik dapat meningkatkan produktivitas kerja secara signifikan.",
+                &["Human Resources", "Management"],
+            ),
+            make_article(
+                "off-domain-bio",
+                "De Novo Genome Assembly of Tropical Rice Cultivars",
+                "Long-read sequencing improves genome assembly contiguity and gene annotation accuracy.",
+                &["Genomics", "Bioinformatics"],
+            ),
+            make_article(
+                "good-eng",
+                "Mechanical Assembly Systems in Manufacturing: Definition and Classification",
+                "Mechanical assembly is defined as the process of joining parts into a finished product. Assembly systems are classified into manual assembly, semi-automated assembly, and robotic assembly lines.",
+                &["Mechanical Engineering", "Manufacturing", "Assembly line"],
+            ),
+            make_article(
+                "good-id",
+                "Analisis Proses Kerja Assembly dan Jenis Perakitan pada Industri Manufaktur",
+                "Kerja assembly merupakan proses perakitan komponen mekanik yang terdiri dari perakitan manual dan otomatis pada lini produksi.",
+                &["Manufacturing", "Perakitan"],
+            ),
+        ];
+
+        let ranked = score_and_filter_articles(candidates, q, &ctx, &filters, &settings);
+
+        // Corruption & HR papers must be completely filtered out!
+        assert!(
+            !ranked.iter().any(|a| a.id == "bad-corruption"),
+            "Corruption paper must be filtered out"
+        );
+        assert!(
+            !ranked.iter().any(|a| a.id == "bad-hr"),
+            "HR paper matching only 'kerja' must be filtered out"
+        );
+
+        // Both manufacturing/mechanical assembly papers must rank above the off-domain genome assembly paper!
+        assert!(ranked.len() >= 2);
+        let top_two_ids: Vec<&str> = ranked.iter().take(2).map(|a| a.id.as_str()).collect();
+        assert!(top_two_ids.contains(&"good-eng"), "Expected good-eng in top 2, got {:?}", top_two_ids);
+        assert!(top_two_ids.contains(&"good-id"), "Expected good-id in top 2, got {:?}", top_two_ids);
+
+        // Verify highlights on top papers are non-empty and never mention stopwords
+        for art in ranked.iter().take(2) {
+            assert!(!art.auto_highlights.is_empty(), "Expected highlights on {}", art.id);
+            for hl in &art.auto_highlights {
+                assert!(!hl.reason.contains(" dan"));
+                assert!(!hl.reason.contains(" nya"));
+            }
+        }
     }
 }

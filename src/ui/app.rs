@@ -1,18 +1,23 @@
-use crate::access::{
-    build_institutional_proxy_url, build_openurl_resolver_link, resolve_legitimate_journal_access,
-};
+use crate::access::resolve_legitimate_journal_access;
 use crate::citations::{
     build_project_markdown_report, format_apa_citation, format_bibtex_citation,
     format_ris_citation, ProjectExportEntry,
 };
-use crate::highlighter::split_into_sentences;
 use crate::importer::import_local_reference_files;
 use crate::models::{
-    AccessStatus, HighlightColor, JournalArticle, JournalSource, ProjectStatus, SearchFilters,
-    SearchResponse, SortBy, UnpaywallResolution,
+    AccessStatus, FullTextFetchResult, JournalArticle, JournalSource, ProjectStatus,
+    SearchFilters, SearchResponse, SortBy, UnpaywallResolution,
 };
+use crate::reader::fetch_article_full_text;
 use crate::search::run_federated_scholarly_search;
 use crate::storage::WorkspaceStore;
+use crate::ui::bookmarks_view::{render_bookmarks_view, BookmarkAction, BookmarksViewState};
+use crate::ui::highlights_view::{render_highlights_view, HighlightAction, HighlightsViewState};
+use crate::ui::reader_view::{render_reader_pane, ReaderAction, ReaderViewState};
+use crate::ui::sidebar_projects::{
+    render_edit_project_modal, render_sidebar_projects, ProjectEditModalState,
+    SidebarProjectAction,
+};
 use crate::ui::theme::{apply_theme, parse_hex_color, render_pill, Palette};
 use eframe::egui;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
@@ -36,6 +41,7 @@ enum WorkerEvent {
         journal_id: String,
         resolution: UnpaywallResolution,
     },
+    FullTextLoaded(FullTextFetchResult),
 }
 
 const PROJECT_COLORS: &[(&str, &str)] = &[
@@ -49,10 +55,10 @@ const PROJECT_COLORS: &[(&str, &str)] = &[
 ];
 
 const EXAMPLE_QUESTIONS: &[&str] = &[
+    "definisi kerja assembly dan jenis-jenis nya",
     "How does intermittent fasting affect insulin sensitivity in adults?",
     "How do transformer attention mechanisms scale to long context reasoning?",
     "What materials improve solid-state lithium battery ionic conductivity?",
-    "How does sleep deprivation impact working memory consolidation?",
 ];
 
 pub struct CiteLensApp {
@@ -70,25 +76,17 @@ pub struct CiteLensApp {
 
     // Selected journal reader state
     selected_article: Option<JournalArticle>,
-    selected_hl_color: HighlightColor,
-    highlight_note_input: String,
-    custom_highlight_text: String,
-    assign_project_id: String,
-    assign_subcat: String,
+    reader_state: ReaderViewState,
     resolving_access_id: Option<String>,
+    fetching_full_text_id: Option<String>,
     access_resolutions: HashMap<String, UnpaywallResolution>,
 
-    // Bookmarks view state
-    bookmark_filter: String,
-    editing_bookmark_id: Option<String>,
-    editing_bookmark_notes: String,
-    editing_bookmark_tags: String,
+    // Dedicated View States
+    bookmarks_state: BookmarksViewState,
+    highlights_state: HighlightsViewState,
+    project_edit_modal: ProjectEditModalState,
 
-    // Highlights view state
-    highlight_filter_text: String,
-    highlight_filter_color: Option<HighlightColor>,
-
-    // Project view / modal state
+    // Project view / create modal state
     show_new_project_modal: bool,
     new_project_name: String,
     new_project_desc: String,
@@ -108,18 +106,21 @@ pub struct CiteLensApp {
 impl CiteLensApp {
     pub fn new(store: WorkspaceStore) -> Self {
         let (tx, rx) = mpsc::channel();
-        let default_proj_id = store
-            .state
-            .projects
-            .first()
-            .map(|p| p.id.clone())
-            .unwrap_or_default();
-        let default_subcat = store
-            .state
-            .projects
-            .first()
-            .and_then(|p| p.categories.first().cloned())
-            .unwrap_or_else(|| "Key Evidence".to_string());
+        let mut reader_state = ReaderViewState::default();
+        if let Some(first_proj) = store.state.projects.first() {
+            reader_state.assign_project_id = first_proj.id.clone();
+            reader_state.assign_subcat = first_proj
+                .categories
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Key Evidence".to_string());
+        }
+        if let Some(first_bm_cat) = store.state.bookmark_categories.first() {
+            reader_state.bookmark_category = first_bm_cat.clone();
+        }
+        if let Some(first_hl_cat) = store.state.highlight_categories.first() {
+            reader_state.selected_hl_category_id = Some(first_hl_cat.id.clone());
+        }
 
         Self {
             store,
@@ -132,19 +133,13 @@ impl CiteLensApp {
             searching: false,
             last_search: None,
             selected_article: None,
-            selected_hl_color: HighlightColor::Answer,
-            highlight_note_input: String::new(),
-            custom_highlight_text: String::new(),
-            assign_project_id: default_proj_id,
-            assign_subcat: default_subcat,
+            reader_state,
             resolving_access_id: None,
+            fetching_full_text_id: None,
             access_resolutions: HashMap::new(),
-            bookmark_filter: String::new(),
-            editing_bookmark_id: None,
-            editing_bookmark_notes: String::new(),
-            editing_bookmark_tags: String::new(),
-            highlight_filter_text: String::new(),
-            highlight_filter_color: None,
+            bookmarks_state: BookmarksViewState::default(),
+            highlights_state: HighlightsViewState::default(),
+            project_edit_modal: ProjectEditModalState::default(),
             show_new_project_modal: false,
             new_project_name: String::new(),
             new_project_desc: String::new(),
@@ -158,6 +153,37 @@ impl CiteLensApp {
         }
     }
 
+    fn select_article_for_reading(&mut self, article: JournalArticle, ctx: &egui::Context) {
+        // Prefer stored copy if it already has cached full text
+        let merged = if let Some(stored) = self.store.state.articles.get(&article.id) {
+            let mut next = article;
+            if next.full_text_sections.is_empty() && !stored.full_text_sections.is_empty() {
+                next.full_text_sections = stored.full_text_sections.clone();
+                next.full_text_source = stored.full_text_source.clone();
+                if next.full_text_excerpt.is_none() {
+                    next.full_text_excerpt = stored.full_text_excerpt.clone();
+                }
+            }
+            next
+        } else {
+            article
+        };
+
+        let should_auto_fetch = merged.full_text_sections.is_empty()
+            && (matches!(
+                merged.oa_status,
+                AccessStatus::OpenAccess | AccessStatus::GreenOaFound | AccessStatus::LocalFile
+            ) || merged.pdf_url.is_some());
+
+        self.reader_state.show_selection_popup = false;
+        self.reader_state.active_selection_text = None;
+        self.selected_article = Some(merged.clone());
+
+        if should_auto_fetch {
+            self.trigger_full_text_fetch(&merged, ctx);
+        }
+    }
+
     fn trigger_search(&mut self, ctx: &egui::Context) {
         let q = self.question_input.trim().to_string();
         if q.is_empty() || self.searching {
@@ -167,7 +193,10 @@ impl CiteLensApp {
         self.filters.year_to = self.year_to_input.trim().parse::<i32>().ok();
 
         self.searching = true;
-        self.toast_message = Some("Searching credible journals across OpenAlex, Crossref, Europe PMC & arXiv...".to_string());
+        self.toast_message = Some(
+            "Searching credible journals across OpenAlex, Crossref, Europe PMC & arXiv..."
+                .to_string(),
+        );
 
         let filters = self.filters.clone();
         let settings = self.store.state.settings.clone();
@@ -192,7 +221,8 @@ impl CiteLensApp {
 
     fn trigger_access_resolution(&mut self, article: &JournalArticle, ctx: &egui::Context) {
         let Some(doi) = article.doi.clone() else {
-            self.toast_message = Some("This reference does not have a DOI to resolve via Unpaywall.".to_string());
+            self.toast_message =
+                Some("This reference does not have a DOI to resolve via Unpaywall.".to_string());
             return;
         };
         let journal_id = article.id.clone();
@@ -211,22 +241,42 @@ impl CiteLensApp {
         });
     }
 
-    fn poll_worker_events(&mut self) {
+    fn trigger_full_text_fetch(&mut self, article: &JournalArticle, ctx: &egui::Context) {
+        if self.fetching_full_text_id.as_deref() == Some(article.id.as_str()) {
+            return;
+        }
+        self.fetching_full_text_id = Some(article.id.clone());
+        self.toast_message = Some("Loading full journal text in app...".to_string());
+
+        let article_clone = article.clone();
+        let settings = self.store.state.settings.clone();
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let result = fetch_article_full_text(&article_clone, &settings);
+            let _ = tx.send(WorkerEvent::FullTextLoaded(result));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn poll_worker_events(&mut self, ctx: &egui::Context) {
         while let Ok(evt) = self.rx.try_recv() {
             match evt {
                 WorkerEvent::SearchComplete(resp) => {
                     self.searching = false;
                     self.store
                         .record_search_history(&resp.question, resp.results.len());
-                    if let Some(first) = resp.results.first() {
-                        self.selected_article = Some(first.clone());
-                    }
+                    let first_art = resp.results.first().cloned();
                     self.toast_message = Some(format!(
                         "Found {} credible journal references in {} ms.",
                         resp.results.len(),
                         resp.took_ms
                     ));
                     self.last_search = Some(resp);
+                    if let Some(first) = first_art {
+                        self.select_article_for_reading(first, ctx);
+                    }
                 }
                 WorkerEvent::AccessResolved {
                     journal_id,
@@ -259,11 +309,41 @@ impl CiteLensApp {
                     self.toast_message = Some(resolution.oa_status_label.clone());
                     self.access_resolutions.insert(journal_id, resolution);
                 }
+                WorkerEvent::FullTextLoaded(ft) => {
+                    if self.fetching_full_text_id.as_deref() == Some(ft.journal_id.as_str()) {
+                        self.fetching_full_text_id = None;
+                    }
+                    if ft.success {
+                        self.store.update_article_full_text(
+                            &ft.journal_id,
+                            ft.sections.clone(),
+                            ft.plain_text.clone(),
+                            ft.source_label.clone(),
+                        );
+                        if let Some(sel) = &mut self.selected_article {
+                            if sel.id == ft.journal_id {
+                                sel.full_text_sections = ft.sections.clone();
+                                sel.full_text_excerpt = Some(ft.plain_text.clone());
+                                sel.full_text_source = Some(ft.source_label.clone());
+                            }
+                        }
+                        if let Some(sr) = &mut self.last_search {
+                            for art in &mut sr.results {
+                                if art.id == ft.journal_id {
+                                    art.full_text_sections = ft.sections.clone();
+                                    art.full_text_excerpt = Some(ft.plain_text.clone());
+                                    art.full_text_source = Some(ft.source_label.clone());
+                                }
+                            }
+                        }
+                    }
+                    self.toast_message = Some(ft.note);
+                }
             }
         }
     }
 
-    fn import_files_dialog(&mut self, target_project_id: Option<String>) {
+    fn import_files_dialog(&mut self, target_project_id: Option<String>, ctx: &egui::Context) {
         let picked = rfd::FileDialog::new()
             .set_title("Import Subscribed PDFs or Reference Files (.pdf, .bib, .ris, .txt, .md)")
             .add_filter(
@@ -283,7 +363,7 @@ impl CiteLensApp {
             }
         }
         if let Some(first) = res.imported_articles.first() {
-            self.selected_article = Some(first.clone());
+            self.select_article_for_reading(first.clone(), ctx);
         }
 
         if res.warnings.is_empty() {
@@ -319,7 +399,13 @@ impl CiteLensApp {
         let slug: String = project
             .name
             .chars()
-            .map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+            .map(|c| {
+                if c.is_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
             .collect();
 
         let save_path = rfd::FileDialog::new()
@@ -400,9 +486,12 @@ impl CiteLensApp {
     }
 
     fn render_sidebar(&mut self, ctx: &egui::Context, palette: Palette) {
+        let mut deferred_project_actions: Vec<SidebarProjectAction> = Vec::new();
+        let mut rerun_question: Option<String> = None;
+
         egui::SidePanel::left("sidebar")
             .resizable(false)
-            .exact_width(248.0)
+            .exact_width(252.0)
             .frame(
                 egui::Frame::NONE
                     .fill(palette.bg_sidebar)
@@ -480,68 +569,21 @@ impl CiteLensApp {
                 });
                 ui.add_space(4.0);
 
+                let active_pid = match &self.active_view {
+                    ActiveView::Project(id) => Some(id.as_str()),
+                    _ => None,
+                };
                 egui::ScrollArea::vertical()
                     .id_salt("sidebar_projects")
                     .max_height(240.0)
                     .show(ui, |ui| {
-                        let projects = self.store.state.projects.clone();
-                        for proj in projects {
-                            let count = self
-                                .store
-                                .state
-                                .project_links
-                                .iter()
-                                .filter(|l| l.project_id == proj.id)
-                                .count();
-                            let active = self.active_view == ActiveView::Project(proj.id.clone());
-                            let dot_color = parse_hex_color(&proj.color_hex);
-
-                            let fill = if active {
-                                palette.accent_soft
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let resp = egui::Frame::NONE
-                                .fill(fill)
-                                .corner_radius(CornerRadius::same(7))
-                                .inner_margin(Margin::symmetric(8, 6))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        let (rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(9.0, 9.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        ui.painter().circle_filled(rect.center(), 4.5, dot_color);
-                                        ui.label(
-                                            RichText::new(&proj.name)
-                                                .size(13.0)
-                                                .color(if active {
-                                                    palette.accent
-                                                } else {
-                                                    palette.text_primary
-                                                })
-                                                .strong(),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new(count.to_string())
-                                                        .size(11.0)
-                                                        .color(palette.text_muted),
-                                                );
-                                            },
-                                        );
-                                    });
-                                })
-                                .response
-                                .interact(egui::Sense::click());
-
-                            if resp.clicked() {
-                                self.active_view = ActiveView::Project(proj.id.clone());
-                                self.project_subcat_filter = "All".to_string();
-                            }
-                        }
+                        deferred_project_actions = render_sidebar_projects(
+                            ui,
+                            &mut self.store,
+                            active_pid,
+                            &mut self.project_edit_modal,
+                            palette,
+                        );
                     });
 
                 ui.add_space(12.0);
@@ -557,7 +599,6 @@ impl CiteLensApp {
                 ui.add_space(4.0);
 
                 let history = self.store.state.search_history.clone();
-                let mut rerun_question: Option<String> = None;
                 egui::ScrollArea::vertical()
                     .id_salt("sidebar_history")
                     .show(ui, |ui| {
@@ -593,13 +634,37 @@ impl CiteLensApp {
                             }
                         }
                     });
-
-                if let Some(q) = rerun_question {
-                    self.question_input = q;
-                    self.active_view = ActiveView::Search;
-                    self.trigger_search(ctx);
-                }
             });
+
+        // Apply sidebar project context menu actions
+        for act in deferred_project_actions {
+            match act {
+                SidebarProjectAction::SelectProject(pid) => {
+                    self.active_view = ActiveView::Project(pid);
+                    self.project_subcat_filter = "All".to_string();
+                }
+                SidebarProjectAction::ImportIntoProject(pid) => {
+                    self.import_files_dialog(Some(pid), ctx);
+                }
+                SidebarProjectAction::ExportProject { project_id, format } => {
+                    self.export_project_dialog(&project_id, format);
+                }
+                SidebarProjectAction::DeletedProject(pid) => {
+                    if self.active_view == ActiveView::Project(pid) {
+                        self.active_view = ActiveView::Search;
+                    }
+                }
+                SidebarProjectAction::Toast(msg) => {
+                    self.toast_message = Some(msg);
+                }
+            }
+        }
+
+        if let Some(q) = rerun_question {
+            self.question_input = q;
+            self.active_view = ActiveView::Search;
+            self.trigger_search(ctx);
+        }
     }
 
     fn nav_button(
@@ -674,12 +739,12 @@ impl CiteLensApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Import Local PDF / BibTeX / RIS").clicked() {
-                            self.import_files_dialog(None);
+                            self.import_files_dialog(None, ctx);
                         }
                     });
                 });
                 ui.label(
-                    RichText::new("Queries credible scholarly journals live and highlights the exact passages answering your question.")
+                    RichText::new("Context-aware bilingual (EN/ID) scholarly search. Highlights exact passages answering your question and lets you read papers in-app.")
                         .size(12.0)
                         .color(palette.text_muted),
                 );
@@ -689,7 +754,7 @@ impl CiteLensApp {
                     let edit = ui.add_sized(
                         [ui.available_width() - 124.0, 34.0],
                         egui::TextEdit::singleline(&mut self.question_input)
-                            .hint_text("e.g., How does intermittent fasting affect insulin sensitivity in adults?")
+                            .hint_text("e.g., definisi kerja assembly dan jenis-jenis nya  OR  How does intermittent fasting affect insulin sensitivity?")
                             .font(egui::TextStyle::Body),
                     );
                     let enter_pressed =
@@ -772,6 +837,14 @@ impl CiteLensApp {
                     .strong()
                     .color(palette.text_secondary),
                 );
+                if !resp.extracted_keywords.is_empty() {
+                    render_pill(
+                        ui,
+                        &format!("Focus: {}", resp.extracted_keywords.join(", ")),
+                        palette.accent_soft,
+                        palette.accent,
+                    );
+                }
                 for stat in &resp.source_stats {
                     let (bg, fg) = if stat.ok {
                         (palette.bg_subtle, palette.text_secondary)
@@ -790,7 +863,7 @@ impl CiteLensApp {
         }
 
         // Empty state with example questions
-        if self.last_search.is_none() && !self.searching {
+        if self.last_search.is_none() && !self.searching && self.selected_article.is_none() {
             egui::Frame::NONE
                 .fill(palette.bg_card)
                 .stroke(Stroke::new(1.0_f32, palette.border))
@@ -806,10 +879,7 @@ impl CiteLensApp {
                     ui.add_space(8.0);
                     let mut chosen: Option<String> = None;
                     for q in EXAMPLE_QUESTIONS {
-                        if ui
-                            .button(RichText::new(*q).color(palette.accent))
-                            .clicked()
-                        {
+                        if ui.button(RichText::new(*q).color(palette.accent)).clicked() {
                             chosen = Some((*q).to_string());
                         }
                     }
@@ -819,7 +889,7 @@ impl CiteLensApp {
                     }
                     ui.add_space(12.0);
                     ui.label(
-                        RichText::new("Credible Sources Enabled: OpenAlex, Crossref (Nature, Science, Elsevier, Springer, Wiley, IEEE, Lancet), Europe PMC / PubMed, arXiv — plus Unpaywall Legal OA & Institutional Proxy support for paid journals.")
+                        RichText::new("Credible Sources Enabled: OpenAlex, Crossref (Nature, Science, Elsevier, Springer, Wiley, IEEE, Lancet), Europe PMC / PubMed, arXiv — plus Unpaywall Legal OA, In-App Full Paper Reader & Institutional Proxy support.")
                             .size(12.0)
                             .color(palette.text_muted),
                     );
@@ -827,62 +897,114 @@ impl CiteLensApp {
             return;
         }
 
-        // Split Pane: Results List (left) + Journal Reader & Highlighter (right)
+        // Split Pane: Results List (left) + Full In-App Journal Reader (right)
         let avail_w = ui.available_width();
         let avail_h = ui.available_height();
-        let left_w = if self.selected_article.is_some() {
-            (avail_w * 0.46).max(340.0)
-        } else {
+        let has_results = self.last_search.is_some() || self.searching;
+        let left_w = if self.selected_article.is_some() && has_results {
+            (avail_w * 0.42).max(320.0)
+        } else if has_results {
             avail_w
+        } else {
+            0.0
         };
+
+        let mut reader_actions: Vec<ReaderAction> = Vec::new();
+        let mut clicked_article: Option<JournalArticle> = None;
 
         ui.horizontal_top(|ui| {
             // Results Column
-            ui.allocate_ui_with_layout(
-                egui::vec2(left_w, avail_h),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("search_results_list")
-                        .show(ui, |ui| {
-                            if self.searching {
-                                ui.add_space(24.0);
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(
-                                        RichText::new("Querying peer-reviewed sources & scoring answer highlights...")
-                                            .color(palette.text_secondary),
-                                    );
-                                });
-                            } else if let Some(resp) = self.last_search.clone() {
-                                if resp.results.is_empty() {
-                                    ui.label(
-                                        RichText::new("No journals matched this query. Try broadening your question or disabling the Open Access filter.")
-                                            .color(palette.text_muted),
-                                    );
+            if has_results {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, avail_h),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("search_results_list")
+                            .show(ui, |ui| {
+                                if self.searching {
+                                    ui.add_space(24.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new("Querying peer-reviewed sources & scoring context-aware answer highlights...")
+                                                .color(palette.text_secondary),
+                                        );
+                                    });
+                                } else if let Some(resp) = self.last_search.clone() {
+                                    if resp.results.is_empty() {
+                                        ui.label(
+                                            RichText::new("No journals matched this query. Try broadening your question or disabling the Open Access filter.")
+                                                .color(palette.text_muted),
+                                        );
+                                    }
+                                    for article in &resp.results {
+                                        if let Some(sel) =
+                                            self.render_result_card(ctx, ui, palette, article)
+                                        {
+                                            clicked_article = Some(sel);
+                                        }
+                                        ui.add_space(8.0);
+                                    }
                                 }
-                                for article in &resp.results {
-                                    self.render_result_card(ctx, ui, palette, article);
-                                    ui.add_space(8.0);
-                                }
-                            }
-                        });
-                },
-            );
+                            });
+                    },
+                );
+            }
 
-            // Reader & Answer Highlighter Column
+            // Full In-App Reader & Block-Text Highlighter Column
             if let Some(selected) = self.selected_article.clone() {
-                ui.add_space(10.0);
-                let right_w = (avail_w - left_w - 14.0).max(320.0);
+                if has_results {
+                    ui.add_space(10.0);
+                }
+                let right_w = if has_results {
+                    (avail_w - left_w - 14.0).max(340.0)
+                } else {
+                    avail_w
+                };
+                let is_resolving =
+                    self.resolving_access_id.as_deref() == Some(selected.id.as_str());
+                let is_fetching_ft =
+                    self.fetching_full_text_id.as_deref() == Some(selected.id.as_str());
+                let res_opt = self.access_resolutions.get(&selected.id).cloned();
+                let cur_q = self.question_input.clone();
+
                 ui.allocate_ui_with_layout(
                     egui::vec2(right_w, avail_h),
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
-                        self.render_reader_pane(ctx, ui, palette, &selected);
+                        reader_actions = render_reader_pane(
+                            ctx,
+                            ui,
+                            &mut self.store,
+                            &mut self.reader_state,
+                            &selected,
+                            is_resolving,
+                            is_fetching_ft,
+                            res_opt.as_ref(),
+                            &cur_q,
+                            palette,
+                        );
                     },
                 );
             }
         });
+
+        if let Some(art) = clicked_article {
+            self.select_article_for_reading(art, ctx);
+        }
+
+        for act in reader_actions {
+            match act {
+                ReaderAction::ResolveAccess(art) => self.trigger_access_resolution(&art, ctx),
+                ReaderAction::FetchFullText(art) => self.trigger_full_text_fetch(&art, ctx),
+                ReaderAction::OpenUrl(url) => self.open_url(&url),
+                ReaderAction::CopyText { text, label } => {
+                    self.copy_to_clipboard(ctx, text, &label)
+                }
+                ReaderAction::Toast(msg) => self.toast_message = Some(msg),
+            }
+        }
     }
 
     fn render_result_card(
@@ -891,7 +1013,8 @@ impl CiteLensApp {
         ui: &mut egui::Ui,
         palette: Palette,
         article: &JournalArticle,
-    ) {
+    ) -> Option<JournalArticle> {
+        let mut clicked = None;
         let is_selected = self
             .selected_article
             .as_ref()
@@ -910,7 +1033,10 @@ impl CiteLensApp {
             } else {
                 palette.bg_card
             })
-            .stroke(Stroke::new(if is_selected { 1.6_f32 } else { 1.0_f32 }, border_color))
+            .stroke(Stroke::new(
+                if is_selected { 1.6_f32 } else { 1.0_f32 },
+                border_color,
+            ))
             .corner_radius(CornerRadius::same(9))
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
@@ -948,7 +1074,7 @@ impl CiteLensApp {
                     )
                     .clicked()
                 {
-                    self.selected_article = Some(article.clone());
+                    clicked = Some(article.clone());
                 }
 
                 // Venue + Year + Authors
@@ -964,12 +1090,15 @@ impl CiteLensApp {
                     article.authors.join(", ")
                 };
                 ui.label(
-                    RichText::new(format!("{} ({}) — {}", article.journal_name, year_str, authors_str))
-                        .size(11.5)
-                        .color(palette.text_muted),
+                    RichText::new(format!(
+                        "{} ({}) — {}",
+                        article.journal_name, year_str, authors_str
+                    ))
+                    .size(11.5)
+                    .color(palette.text_muted),
                 );
 
-                // Highlighted Answer Preview right inside the search card!
+                // Highlighted Answer Preview right inside the search card
                 if let Some(top_hl) = article.auto_highlights.first() {
                     ui.add_space(6.0);
                     egui::Frame::NONE
@@ -995,7 +1124,7 @@ impl CiteLensApp {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui.small_button("Read & Highlight").clicked() {
-                        self.selected_article = Some(article.clone());
+                        clicked = Some(article.clone());
                     }
                     let bm_label = if is_bookmarked {
                         "Bookmarked"
@@ -1003,15 +1132,19 @@ impl CiteLensApp {
                         "Bookmark"
                     };
                     if ui.small_button(bm_label).clicked() {
-                        let added = self.store.toggle_bookmark(
+                        let added = self.store.toggle_bookmark_in_category(
                             article,
                             article
                                 .matched_question
                                 .clone()
                                 .or_else(|| Some(self.question_input.clone())),
+                            Some(&self.reader_state.bookmark_category),
                         );
                         self.toast_message = Some(if added {
-                            "Saved to Bookmarks for quick reference.".to_string()
+                            format!(
+                                "Saved to Bookmarks ({}).",
+                                self.reader_state.bookmark_category
+                            )
                         } else {
                             "Removed from Bookmarks.".to_string()
                         });
@@ -1021,951 +1154,8 @@ impl CiteLensApp {
                     }
                 });
             });
-    }
 
-    fn render_reader_pane(
-        &mut self,
-        ctx: &egui::Context,
-        ui: &mut egui::Ui,
-        palette: Palette,
-        article: &JournalArticle,
-    ) {
-        let is_bookmarked = self.store.is_bookmarked(&article.id);
-        let user_highlights: Vec<_> = self
-            .store
-            .highlights_for_journal(&article.id)
-            .into_iter()
-            .cloned()
-            .collect();
-        let resolution = self.access_resolutions.get(&article.id).cloned();
-
-        egui::Frame::NONE
-            .fill(palette.bg_card)
-            .stroke(Stroke::new(1.0_f32, palette.border))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(14))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("reader_scroll")
-                    .show(ui, |ui| {
-                        // Title + Close
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(&article.title)
-                                    .size(16.0)
-                                    .strong()
-                                    .color(palette.text_primary),
-                            );
-                        });
-                        ui.add_space(4.0);
-
-                        // Venue, Publisher, DOI, Badges
-                        let year_str = article
-                            .year
-                            .map(|y| y.to_string())
-                            .unwrap_or_else(|| "n.d.".to_string());
-                        ui.label(
-                            RichText::new(format!(
-                                "{} ({}){}",
-                                article.journal_name,
-                                year_str,
-                                article
-                                    .publisher
-                                    .as_deref()
-                                    .map(|p| format!(" • {p}"))
-                                    .unwrap_or_default()
-                            ))
-                            .size(12.5)
-                            .color(palette.text_secondary),
-                        );
-                        if !article.authors.is_empty() {
-                            ui.label(
-                                RichText::new(article.authors.join(", "))
-                                    .size(11.5)
-                                    .color(palette.text_muted),
-                            );
-                        }
-                        if let Some(doi) = &article.doi {
-                            ui.label(
-                                RichText::new(format!("DOI: {doi}"))
-                                    .size(11.5)
-                                    .color(palette.accent),
-                            );
-                        }
-
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            let (abg, afg) = palette.access_badge_colors(article.oa_status);
-                            render_pill(ui, article.oa_status.label(), abg, afg);
-                            for b in &article.credibility_badges {
-                                render_pill(ui, b, palette.bg_subtle, palette.text_secondary);
-                            }
-                        });
-
-                        ui.add_space(10.0);
-
-                        // Paid & Full-Text Access Box (100% Sanctioned & Legal)
-                        egui::Frame::NONE
-                            .fill(palette.bg_subtle)
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(10))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("Journal Access & Citation Actions")
-                                        .size(12.0)
-                                        .strong()
-                                        .color(palette.text_primary),
-                                );
-                                if let Some(note) = &article.oa_source_note {
-                                    ui.label(
-                                        RichText::new(note)
-                                            .size(11.5)
-                                            .color(palette.text_secondary),
-                                    );
-                                }
-                                if let Some(res) = &resolution {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Unpaywall Check: {}",
-                                            res.oa_status_label
-                                        ))
-                                        .size(11.5)
-                                        .strong()
-                                        .color(if res.is_oa {
-                                            palette.success
-                                        } else {
-                                            palette.warning
-                                        }),
-                                    );
-                                }
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    let pdf_link = resolution
-                                        .as_ref()
-                                        .and_then(|r| r.best_pdf_url.clone())
-                                        .or_else(|| article.pdf_url.clone());
-
-                                    if let Some(pdf) = pdf_link {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("Open Legal PDF")
-                                                        .color(Color32::WHITE)
-                                                        .strong(),
-                                                )
-                                                .fill(palette.success),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.open_url(&pdf);
-                                        }
-                                    }
-
-                                    let is_resolving = self
-                                        .resolving_access_id
-                                        .as_deref()
-                                        == Some(article.id.as_str());
-                                    if article.doi.is_some()
-                                        && ui
-                                            .add_enabled(
-                                                !is_resolving,
-                                                egui::Button::new(if is_resolving {
-                                                    "Checking Unpaywall..."
-                                                } else {
-                                                    "Find Legal OA (Unpaywall)"
-                                                }),
-                                            )
-                                            .clicked()
-                                    {
-                                        self.trigger_access_resolution(article, ctx);
-                                    }
-
-                                    if let Some(proxy_url) = build_institutional_proxy_url(
-                                        article.url.as_deref(),
-                                        article.doi.as_deref(),
-                                        &self.store.state.settings,
-                                    ) {
-                                        let inst_label = if self
-                                            .store
-                                            .state
-                                            .settings
-                                            .institution_name
-                                            .is_empty()
-                                        {
-                                            "Open via Institution Proxy".to_string()
-                                        } else {
-                                            format!(
-                                                "Open via {}",
-                                                self.store.state.settings.institution_name
-                                            )
-                                        };
-                                        if ui.button(inst_label).clicked() {
-                                            self.open_url(&proxy_url);
-                                        }
-                                    }
-
-                                    if let Some(openurl) = build_openurl_resolver_link(
-                                        article.doi.as_deref(),
-                                        &self.store.state.settings,
-                                    ) {
-                                        if ui.button("Library OpenURL").clicked() {
-                                            self.open_url(&openurl);
-                                        }
-                                    }
-
-                                    if let Some(url) = &article.url {
-                                        if ui.button("Publisher / DOI").clicked() {
-                                            self.open_url(url);
-                                        }
-                                    }
-                                });
-
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui
-                                        .button(if is_bookmarked {
-                                            "Bookmarked (Remove)"
-                                        } else {
-                                            "Bookmark Reference"
-                                        })
-                                        .clicked()
-                                    {
-                                        self.store.toggle_bookmark(
-                                            article,
-                                            article.matched_question.clone(),
-                                        );
-                                    }
-                                    if ui.button("Copy APA").clicked() {
-                                        self.copy_to_clipboard(
-                                            ctx,
-                                            format_apa_citation(article),
-                                            "APA citation",
-                                        );
-                                    }
-                                    if ui.button("Copy BibTeX").clicked() {
-                                        self.copy_to_clipboard(
-                                            ctx,
-                                            format_bibtex_citation(article),
-                                            "BibTeX",
-                                        );
-                                    }
-                                    if ui.button("Copy RIS").clicked() {
-                                        self.copy_to_clipboard(
-                                            ctx,
-                                            format_ris_citation(article),
-                                            "RIS",
-                                        );
-                                    }
-                                });
-                            });
-
-                        ui.add_space(10.0);
-
-                        // Project Categorization Controls
-                        egui::Frame::NONE
-                            .fill(palette.bg_subtle)
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(10))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("Categorize into Project")
-                                        .size(12.0)
-                                        .strong()
-                                        .color(palette.text_primary),
-                                );
-                                let projects = self.store.state.projects.clone();
-                                if !projects.is_empty() {
-                                    if !projects.iter().any(|p| p.id == self.assign_project_id) {
-                                        self.assign_project_id = projects[0].id.clone();
-                                    }
-                                    let current_proj = projects
-                                        .iter()
-                                        .find(|p| p.id == self.assign_project_id)
-                                        .unwrap_or(&projects[0]);
-
-                                    if !current_proj.categories.contains(&self.assign_subcat) {
-                                        self.assign_subcat = current_proj
-                                            .categories
-                                            .first()
-                                            .cloned()
-                                            .unwrap_or_else(|| "Key Evidence".to_string());
-                                    }
-
-                                    ui.horizontal_wrapped(|ui| {
-                                        egui::ComboBox::from_id_salt("assign_proj_combo")
-                                            .selected_text(&current_proj.name)
-                                            .show_ui(ui, |ui| {
-                                                for p in &projects {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut self.assign_project_id,
-                                                            p.id.clone(),
-                                                            &p.name,
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        self.assign_subcat = p
-                                                            .categories
-                                                            .first()
-                                                            .cloned()
-                                                            .unwrap_or_else(|| {
-                                                                "Key Evidence".to_string()
-                                                            });
-                                                    }
-                                                }
-                                            });
-
-                                        egui::ComboBox::from_id_salt("assign_subcat_combo")
-                                            .selected_text(&self.assign_subcat)
-                                            .show_ui(ui, |ui| {
-                                                for cat in &current_proj.categories {
-                                                    ui.selectable_value(
-                                                        &mut self.assign_subcat,
-                                                        cat.clone(),
-                                                        cat,
-                                                    );
-                                                }
-                                            });
-
-                                        if ui.button("Assign").clicked() {
-                                            self.store.assign_journal_to_project(
-                                                &self.assign_project_id,
-                                                article,
-                                                Some(&self.assign_subcat),
-                                            );
-                                            self.toast_message = Some(format!(
-                                                "Added journal to '{}' -> '{}'.",
-                                                current_proj.name, self.assign_subcat
-                                            ));
-                                        }
-                                    });
-
-                                    // Show currently linked projects
-                                    let linked: Vec<_> = self
-                                        .store
-                                        .state
-                                        .project_links
-                                        .iter()
-                                        .filter(|l| l.journal_id == article.id)
-                                        .cloned()
-                                        .collect();
-                                    if !linked.is_empty() {
-                                        ui.add_space(4.0);
-                                        ui.horizontal_wrapped(|ui| {
-                                            for link in linked {
-                                                if let Some(p) = self
-                                                    .store
-                                                    .state
-                                                    .projects
-                                                    .iter()
-                                                    .find(|p| p.id == link.project_id)
-                                                {
-                                                    let c = parse_hex_color(&p.color_hex);
-                                                    render_pill(
-                                                        ui,
-                                                        &format!("{} / {}", p.name, link.sub_category),
-                                                        c.linear_multiply(0.18),
-                                                        c,
-                                                    );
-                                                }
-                                            }
-                                        });
-                                    }
-                                }
-                            });
-
-                        ui.add_space(12.0);
-
-                        // Interactive Answer Highlighting Section
-                        ui.label(
-                            RichText::new("Abstract & Answer Highlights")
-                                .size(14.0)
-                                .strong()
-                                .color(palette.text_primary),
-                        );
-                        ui.label(
-                            RichText::new("Auto-highlighted sentences answer your question. Click any sentence below to save it as a manual highlight.")
-                                .size(11.5)
-                                .color(palette.text_muted),
-                        );
-                        ui.add_space(6.0);
-
-                        // Highlight Color Picker + Note Bar
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("Highlight brush:").size(11.5).color(palette.text_secondary));
-                            for hc in HighlightColor::all() {
-                                let (bg, fg) = palette.highlight_colors(hc);
-                                let selected = self.selected_hl_color == hc;
-                                let btn = egui::Button::new(
-                                    RichText::new(hc.label()).size(11.5).strong().color(fg),
-                                )
-                                .fill(bg)
-                                .stroke(Stroke::new(
-                                    if selected { 2.0_f32 } else { 0.8_f32 },
-                                    if selected { palette.accent } else { palette.border },
-                                ));
-                                if ui.add(btn).clicked() {
-                                    self.selected_hl_color = hc;
-                                }
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.add_sized(
-                                [ui.available_width(), 26.0],
-                                egui::TextEdit::singleline(&mut self.highlight_note_input)
-                                    .hint_text("Optional note to attach when you click a sentence to highlight..."),
-                            );
-                        });
-                        ui.add_space(6.0);
-
-                        let body_text = if !article.abstract_text.is_empty() {
-                            article.abstract_text.as_str()
-                        } else {
-                            article.full_text_excerpt.as_deref().unwrap_or("")
-                        };
-
-                        if body_text.is_empty() {
-                            ui.label(
-                                RichText::new("No publisher abstract was provided for this entry. Use 'Find Legal OA (Unpaywall)' or 'Open via Institution Proxy' to view full text.")
-                                    .italics()
-                                    .color(palette.text_muted),
-                            );
-                        } else {
-                            let sentences = split_into_sentences(body_text);
-                            let mut sentence_to_save: Option<String> = None;
-
-                            for (idx, sentence) in sentences.iter().enumerate() {
-                                let auto_match = article
-                                    .auto_highlights
-                                    .iter()
-                                    .find(|ah| ah.sentence_index == idx);
-                                let manual_match = user_highlights
-                                    .iter()
-                                    .find(|uh| uh.text.eq_ignore_ascii_case(sentence));
-
-                                let (bg, fg, tag) = if let Some(uh) = manual_match {
-                                    let (b, f) = palette.highlight_colors(uh.color);
-                                    (b, f, Some(format!("SAVED {}", uh.color.label().to_uppercase())))
-                                } else if let Some(ah) = auto_match {
-                                    (
-                                        palette.answer_bg,
-                                        palette.answer_text,
-                                        Some(format!("AUTO ANSWER • {}", ah.reason)),
-                                    )
-                                } else {
-                                    (Color32::TRANSPARENT, palette.text_primary, None)
-                                };
-
-                                let frame_resp = egui::Frame::NONE
-                                    .fill(bg)
-                                    .stroke(if tag.is_some() {
-                                        Stroke::new(1.0_f32, palette.answer_border)
-                                    } else {
-                                        Stroke::NONE
-                                    })
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::symmetric(8, 5))
-                                    .show(ui, |ui| {
-                                        if let Some(t) = &tag {
-                                            ui.label(
-                                                RichText::new(t)
-                                                    .size(10.0)
-                                                    .strong()
-                                                    .color(palette.accent),
-                                            );
-                                        }
-                                        ui.label(RichText::new(sentence).size(13.0).color(fg));
-                                    })
-                                    .response
-                                    .interact(egui::Sense::click())
-                                    .on_hover_text("Click to highlight and save this sentence");
-
-                                if frame_resp.clicked() {
-                                    sentence_to_save = Some(sentence.clone());
-                                }
-                                ui.add_space(3.0);
-                            }
-
-                            if let Some(sent) = sentence_to_save {
-                                self.store.add_highlight(
-                                    article,
-                                    sent,
-                                    self.selected_hl_color,
-                                    self.highlight_note_input.clone(),
-                                    article.matched_question.clone().or_else(|| {
-                                        if self.question_input.trim().is_empty() {
-                                            None
-                                        } else {
-                                            Some(self.question_input.clone())
-                                        }
-                                    }),
-                                );
-                                self.highlight_note_input.clear();
-                                self.toast_message = Some(format!(
-                                    "Saved {} highlight to journal.",
-                                    self.selected_hl_color.label()
-                                ));
-                            }
-                        }
-
-                        // Custom Passage Highlight Input (for quotes from PDFs / publisher site)
-                        ui.add_space(10.0);
-                        ui.collapsing("Add Custom Highlight Quote (e.g., from PDF)", |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut self.custom_highlight_text)
-                                    .desired_rows(2)
-                                    .hint_text("Paste any exact quote from the paper..."),
-                            );
-                            if ui
-                                .add_enabled(
-                                    !self.custom_highlight_text.trim().is_empty(),
-                                    egui::Button::new("Save Custom Highlight"),
-                                )
-                                .clicked()
-                            {
-                                let quote = self.custom_highlight_text.trim().to_string();
-                                self.store.add_highlight(
-                                    article,
-                                    quote,
-                                    self.selected_hl_color,
-                                    self.highlight_note_input.clone(),
-                                    article.matched_question.clone(),
-                                );
-                                self.custom_highlight_text.clear();
-                                self.highlight_note_input.clear();
-                                self.toast_message = Some("Saved custom highlight.".to_string());
-                            }
-                        });
-
-                        // Saved Highlights for this Journal
-                        if !user_highlights.is_empty() {
-                            ui.add_space(12.0);
-                            ui.separator();
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(format!("Saved Highlights ({})", user_highlights.len()))
-                                    .size(13.5)
-                                    .strong()
-                                    .color(palette.text_primary),
-                            );
-                            let mut to_delete: Option<String> = None;
-                            for h in &user_highlights {
-                                let (bg, fg) = palette.highlight_colors(h.color);
-                                egui::Frame::NONE
-                                    .fill(bg)
-                                    .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::same(8))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(h.color.label().to_uppercase())
-                                                    .size(10.5)
-                                                    .strong()
-                                                    .color(fg),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui.small_button("Delete").clicked() {
-                                                        to_delete = Some(h.id.clone());
-                                                    }
-                                                },
-                                            );
-                                        });
-                                        ui.label(RichText::new(format!("\"{}\"", h.text)).size(12.5).color(fg));
-                                        if !h.note.is_empty() {
-                                            ui.label(
-                                                RichText::new(format!("Note: {}", h.note))
-                                                    .size(11.5)
-                                                    .italics()
-                                                    .color(fg),
-                                            );
-                                        }
-                                    });
-                                ui.add_space(4.0);
-                            }
-                            if let Some(id) = to_delete {
-                                self.store.delete_highlight(&id);
-                            }
-                        }
-                    });
-            });
-    }
-
-    fn render_bookmarks_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, palette: Palette) {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Bookmarked References")
-                    .size(19.0)
-                    .strong()
-                    .color(palette.text_primary),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_sized(
-                    [260.0, 28.0],
-                    egui::TextEdit::singleline(&mut self.bookmark_filter)
-                        .hint_text("Filter bookmarks by title, tag, or question..."),
-                );
-            });
-        });
-        ui.add_space(8.0);
-
-        let filter_lower = self.bookmark_filter.trim().to_lowercase();
-        let bookmarks = self.store.state.bookmarks.clone();
-
-        if bookmarks.is_empty() {
-            egui::Frame::NONE
-                .fill(palette.bg_card)
-                .stroke(Stroke::new(1.0_f32, palette.border))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(24))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("No bookmarks yet.")
-                            .size(15.0)
-                            .strong()
-                            .color(palette.text_primary),
-                    );
-                    ui.label(
-                        RichText::new("Search for a research question and click 'Bookmark' on any journal to save it here with its highlighted answer and question context.")
-                            .color(palette.text_muted),
-                    );
-                });
-            return;
-        }
-
-        let mut remove_id: Option<String> = None;
-        let mut open_article: Option<JournalArticle> = None;
-
-        egui::ScrollArea::vertical()
-            .id_salt("bookmarks_scroll")
-            .show(ui, |ui| {
-                for bm in &bookmarks {
-                    let Some(article) = self.store.state.articles.get(&bm.journal_id).cloned() else {
-                        continue;
-                    };
-                    if !filter_lower.is_empty() {
-                        let hay = format!(
-                            "{} {} {} {} {}",
-                            article.title,
-                            article.journal_name,
-                            bm.question_context.as_deref().unwrap_or(""),
-                            bm.notes,
-                            bm.tags.join(" ")
-                        )
-                        .to_lowercase();
-                        if !hay.contains(&filter_lower) {
-                            continue;
-                        }
-                    }
-
-                    egui::Frame::NONE
-                        .fill(palette.bg_card)
-                        .stroke(Stroke::new(1.0_f32, palette.border))
-                        .corner_radius(CornerRadius::same(9))
-                        .inner_margin(Margin::same(14))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(&article.title)
-                                        .size(15.0)
-                                        .strong()
-                                        .color(palette.text_primary),
-                                );
-                            });
-                            ui.label(
-                                RichText::new(format_apa_citation(&article))
-                                    .size(11.5)
-                                    .color(palette.text_muted),
-                            );
-                            if let Some(q) = &bm.question_context {
-                                if !q.is_empty() {
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(format!("Question: {q}"))
-                                            .size(12.0)
-                                            .strong()
-                                            .color(palette.accent),
-                                    );
-                                }
-                            }
-                            if let Some(ah) = article.auto_highlights.first() {
-                                ui.add_space(4.0);
-                                egui::Frame::NONE
-                                    .fill(palette.answer_bg)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::same(8))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(format!("\"{}\"", ah.text))
-                                                .size(12.0)
-                                                .color(palette.answer_text),
-                                        );
-                                    });
-                            }
-
-                            // Tags
-                            if !bm.tags.is_empty() {
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    for t in &bm.tags {
-                                        render_pill(
-                                            ui,
-                                            &format!("#{t}"),
-                                            palette.bg_subtle,
-                                            palette.text_secondary,
-                                        );
-                                    }
-                                });
-                            }
-
-                            // Inline Notes / Tags editor
-                            if self.editing_bookmark_id.as_deref() == Some(bm.journal_id.as_str()) {
-                                ui.add_space(6.0);
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut self.editing_bookmark_notes)
-                                        .desired_rows(2)
-                                        .hint_text("Personal reference notes..."),
-                                );
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.editing_bookmark_tags)
-                                        .hint_text("Comma-separated tags (e.g., insulin, RCT, key)"),
-                                );
-                                ui.horizontal(|ui| {
-                                    if ui.button("Save Notes").clicked() {
-                                        let tags: Vec<String> = self
-                                            .editing_bookmark_tags
-                                            .split(',')
-                                            .map(|s| s.trim().to_string())
-                                            .filter(|s| !s.is_empty())
-                                            .collect();
-                                        self.store.update_bookmark_meta(
-                                            &bm.journal_id,
-                                            self.editing_bookmark_notes.clone(),
-                                            tags,
-                                        );
-                                        self.editing_bookmark_id = None;
-                                        self.toast_message = Some("Bookmark updated.".to_string());
-                                    }
-                                    if ui.button("Cancel").clicked() {
-                                        self.editing_bookmark_id = None;
-                                    }
-                                });
-                            } else if !bm.notes.is_empty() {
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(format!("Notes: {}", bm.notes))
-                                        .size(12.0)
-                                        .color(palette.text_secondary),
-                                );
-                            }
-
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.small_button("Open in Reader").clicked() {
-                                    open_article = Some(article.clone());
-                                }
-                                if ui.small_button("Edit Notes & Tags").clicked() {
-                                    self.editing_bookmark_id = Some(bm.journal_id.clone());
-                                    self.editing_bookmark_notes = bm.notes.clone();
-                                    self.editing_bookmark_tags = bm.tags.join(", ");
-                                }
-                                if ui.small_button("Copy APA").clicked() {
-                                    self.copy_to_clipboard(
-                                        ctx,
-                                        format_apa_citation(&article),
-                                        "APA citation",
-                                    );
-                                }
-                                if ui.small_button("Copy BibTeX").clicked() {
-                                    self.copy_to_clipboard(
-                                        ctx,
-                                        format_bibtex_citation(&article),
-                                        "BibTeX",
-                                    );
-                                }
-                                if ui.small_button("Remove Bookmark").clicked() {
-                                    remove_id = Some(bm.journal_id.clone());
-                                }
-                            });
-                        });
-                    ui.add_space(8.0);
-                }
-            });
-
-        if let Some(id) = remove_id {
-            if let Some(art) = self.store.state.articles.get(&id).cloned() {
-                self.store.toggle_bookmark(&art, None);
-            }
-        }
-        if let Some(art) = open_article {
-            self.selected_article = Some(art);
-            self.active_view = ActiveView::Search;
-        }
-    }
-
-    fn render_highlights_view(&mut self, ui: &mut egui::Ui, palette: Palette) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("Saved Answer & Study Highlights")
-                    .size(19.0)
-                    .strong()
-                    .color(palette.text_primary),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_sized(
-                    [230.0, 28.0],
-                    egui::TextEdit::singleline(&mut self.highlight_filter_text)
-                        .hint_text("Search highlights or notes..."),
-                );
-            });
-        });
-
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_label(self.highlight_filter_color.is_none(), "All")
-                .clicked()
-            {
-                self.highlight_filter_color = None;
-            }
-            for hc in HighlightColor::all() {
-                if ui
-                    .selectable_label(self.highlight_filter_color == Some(hc), hc.label())
-                    .clicked()
-                {
-                    self.highlight_filter_color = Some(hc);
-                }
-            }
-        });
-        ui.add_space(8.0);
-
-        let highlights = self.store.state.highlights.clone();
-        let needle = self.highlight_filter_text.trim().to_lowercase();
-
-        if highlights.is_empty() {
-            egui::Frame::NONE
-                .fill(palette.bg_card)
-                .stroke(Stroke::new(1.0_f32, palette.border))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(24))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("No saved highlights yet.")
-                            .size(15.0)
-                            .strong()
-                            .color(palette.text_primary),
-                    );
-                    ui.label(
-                        RichText::new("Open any journal in the Reader and click a sentence to highlight it as an Answer, Key Finding, Methodology, or Caveat.")
-                            .color(palette.text_muted),
-                    );
-                });
-            return;
-        }
-
-        let mut delete_id: Option<String> = None;
-        let mut open_article: Option<JournalArticle> = None;
-
-        egui::ScrollArea::vertical()
-            .id_salt("highlights_scroll")
-            .show(ui, |ui| {
-                for h in &highlights {
-                    if let Some(col) = self.highlight_filter_color {
-                        if h.color != col {
-                            continue;
-                        }
-                    }
-                    let article = self.store.state.articles.get(&h.journal_id).cloned();
-                    if !needle.is_empty() {
-                        let title = article.as_ref().map(|a| a.title.as_str()).unwrap_or("");
-                        let hay = format!(
-                            "{} {} {} {}",
-                            h.text,
-                            h.note,
-                            h.question_context.as_deref().unwrap_or(""),
-                            title
-                        )
-                        .to_lowercase();
-                        if !hay.contains(&needle) {
-                            continue;
-                        }
-                    }
-
-                    let (bg, fg) = palette.highlight_colors(h.color);
-                    egui::Frame::NONE
-                        .fill(palette.bg_card)
-                        .stroke(Stroke::new(1.0_f32, palette.border))
-                        .corner_radius(CornerRadius::same(9))
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                render_pill(ui, h.color.label(), bg, fg);
-                                if let Some(q) = &h.question_context {
-                                    ui.label(
-                                        RichText::new(format!("Q: {q}"))
-                                            .size(11.5)
-                                            .color(palette.accent),
-                                    );
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("Delete").clicked() {
-                                            delete_id = Some(h.id.clone());
-                                        }
-                                        if let Some(art) = &article {
-                                            if ui.small_button("Open Journal").clicked() {
-                                                open_article = Some(art.clone());
-                                            }
-                                        }
-                                    },
-                                );
-                            });
-                            ui.add_space(4.0);
-                            egui::Frame::NONE
-                                .fill(bg)
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::same(8))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(format!("\"{}\"", h.text))
-                                            .size(13.0)
-                                            .color(fg),
-                                    );
-                                });
-                            if !h.note.is_empty() {
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(format!("Note: {}", h.note))
-                                        .size(12.0)
-                                        .color(palette.text_secondary),
-                                );
-                            }
-                            if let Some(art) = &article {
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Source: {} ({})",
-                                        art.title,
-                                        art.journal_name
-                                    ))
-                                    .size(11.5)
-                                    .color(palette.text_muted),
-                                );
-                            }
-                        });
-                    ui.add_space(8.0);
-                }
-            });
-
-        if let Some(id) = delete_id {
-            self.store.delete_highlight(&id);
-        }
-        if let Some(art) = open_article {
-            self.selected_article = Some(art);
-            self.active_view = ActiveView::Search;
-        }
+        clicked
     }
 
     fn render_project_view(
@@ -2010,15 +1200,24 @@ impl CiteLensApp {
                         if ui.button("Delete Project").clicked() {
                             self.store.delete_project(&project.id);
                             self.active_view = ActiveView::Search;
-                            self.toast_message = Some(format!("Deleted project '{}'.", project.name));
+                            self.toast_message =
+                                Some(format!("Deleted project '{}'.", project.name));
                         }
                         let mut status = project.status;
                         egui::ComboBox::from_id_salt("proj_status_combo")
                             .selected_text(status.label())
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut status, ProjectStatus::Active, "Active");
-                                ui.selectable_value(&mut status, ProjectStatus::Reviewing, "Reviewing");
-                                ui.selectable_value(&mut status, ProjectStatus::Completed, "Completed");
+                                ui.selectable_value(
+                                    &mut status,
+                                    ProjectStatus::Reviewing,
+                                    "Reviewing",
+                                );
+                                ui.selectable_value(
+                                    &mut status,
+                                    ProjectStatus::Completed,
+                                    "Completed",
+                                );
                             });
                         if status != project.status {
                             self.store.set_project_status(&project.id, status);
@@ -2037,7 +1236,7 @@ impl CiteLensApp {
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Import PDF / BibTeX / RIS into Project").clicked() {
-                        self.import_files_dialog(Some(project.id.clone()));
+                        self.import_files_dialog(Some(project.id.clone()), ctx);
                     }
                     if ui.button("Export Markdown Report").clicked() {
                         self.export_project_dialog(&project.id, "markdown");
@@ -2073,7 +1272,9 @@ impl CiteLensApp {
                         egui::TextEdit::singleline(&mut self.new_subcat_input)
                             .hint_text("New category..."),
                     );
-                    if ui.small_button("+ Add").clicked() && !self.new_subcat_input.trim().is_empty() {
+                    if ui.small_button("+ Add").clicked()
+                        && !self.new_subcat_input.trim().is_empty()
+                    {
                         self.store
                             .add_project_subcategory(&project.id, &self.new_subcat_input);
                         self.new_subcat_input.clear();
@@ -2195,7 +1396,6 @@ impl CiteLensApp {
                                         "APA citation",
                                     );
                                 }
-                                // Quick re-categorize dropdown
                                 let mut cat = link.sub_category.clone();
                                 egui::ComboBox::from_id_salt(format!("recat_{}", article.id))
                                     .selected_text(&cat)
@@ -2224,12 +1424,12 @@ impl CiteLensApp {
             self.store.remove_journal_from_project(&project.id, &jid);
         }
         if let Some(art) = open_art {
-            self.selected_article = Some(art);
+            self.select_article_for_reading(art, ctx);
             self.active_view = ActiveView::Search;
         }
     }
 
-    fn render_settings_view(&mut self, ui: &mut egui::Ui, palette: Palette) {
+    fn render_settings_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, palette: Palette) {
         egui::ScrollArea::vertical()
             .id_salt("settings_scroll")
             .show(ui, |ui| {
@@ -2271,7 +1471,7 @@ impl CiteLensApp {
                             ),
                             (
                                 JournalSource::EuropePmc,
-                                "Europe PMC / PubMed — Peer-reviewed biomedical & life sciences full abstracts",
+                                "Europe PMC / PubMed — Peer-reviewed biomedical & life sciences full abstracts & XML",
                             ),
                             (
                                 JournalSource::Arxiv,
@@ -2438,7 +1638,7 @@ impl CiteLensApp {
                                     Some("Saved Paid & Institutional Access settings.".to_string());
                             }
                             if ui.button("Import Subscribed Local PDF / BibTeX / RIS").clicked() {
-                                self.import_files_dialog(None);
+                                self.import_files_dialog(None, ctx);
                             }
                         });
                     });
@@ -2469,7 +1669,7 @@ impl CiteLensApp {
                 ui.add_sized(
                     [360.0, 28.0],
                     egui::TextEdit::singleline(&mut self.new_project_name)
-                        .hint_text("e.g., Thesis: Metabolic Health"),
+                        .hint_text("e.g., Thesis: Manufacturing Assembly"),
                 );
                 ui.add_space(6.0);
                 ui.label("Description:");
@@ -2492,12 +1692,14 @@ impl CiteLensApp {
                         let selected = self.new_project_color == *hex;
                         if ui
                             .add(
-                                egui::Button::new(RichText::new(*name).size(11.5).color(Color32::WHITE))
-                                    .fill(col)
-                                    .stroke(Stroke::new(
-                                        if selected { 2.0_f32 } else { 0.0_f32 },
-                                        palette.text_primary,
-                                    )),
+                                egui::Button::new(
+                                    RichText::new(*name).size(11.5).color(Color32::WHITE),
+                                )
+                                .fill(col)
+                                .stroke(Stroke::new(
+                                    if selected { 2.0_f32 } else { 0.0_f32 },
+                                    palette.text_primary,
+                                )),
                             )
                             .clicked()
                         {
@@ -2548,10 +1750,10 @@ impl CiteLensApp {
 
 impl eframe::App for CiteLensApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_worker_events();
+        self.poll_worker_events(ctx);
         let palette = apply_theme(ctx, self.dark_mode);
 
-        // Top toast notification bar if present
+        // Bottom status bar toast if present
         if let Some(msg) = self.toast_message.clone() {
             egui::TopBottomPanel::bottom("status_bar")
                 .frame(
@@ -2562,11 +1764,7 @@ impl eframe::App for CiteLensApp {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(msg)
-                                .size(12.0)
-                                .color(palette.text_secondary),
-                        );
+                        ui.label(RichText::new(msg).size(12.0).color(palette.text_secondary));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Dismiss").clicked() {
                                 self.toast_message = None;
@@ -2586,12 +1784,61 @@ impl eframe::App for CiteLensApp {
             )
             .show(ctx, |ui| match self.active_view.clone() {
                 ActiveView::Search => self.render_search_view(ctx, ui, palette),
-                ActiveView::Bookmarks => self.render_bookmarks_view(ctx, ui, palette),
-                ActiveView::Highlights => self.render_highlights_view(ui, palette),
+                ActiveView::Bookmarks => {
+                    let actions = render_bookmarks_view(
+                        ui,
+                        &mut self.store,
+                        &mut self.bookmarks_state,
+                        palette,
+                    );
+                    for act in actions {
+                        match act {
+                            BookmarkAction::OpenInReader(art) => {
+                                self.select_article_for_reading(art, ctx);
+                                self.active_view = ActiveView::Search;
+                            }
+                            BookmarkAction::CopyText { text, label } => {
+                                self.copy_to_clipboard(ctx, text, &label);
+                            }
+                            BookmarkAction::Toast(msg) => {
+                                self.toast_message = Some(msg);
+                            }
+                        }
+                    }
+                }
+                ActiveView::Highlights => {
+                    let actions = render_highlights_view(
+                        ui,
+                        &mut self.store,
+                        &mut self.highlights_state,
+                        palette,
+                    );
+                    for act in actions {
+                        match act {
+                            HighlightAction::OpenInReader(art) => {
+                                self.select_article_for_reading(art, ctx);
+                                self.active_view = ActiveView::Search;
+                            }
+                            HighlightAction::SearchQuestion(q) => {
+                                self.question_input = q;
+                                self.active_view = ActiveView::Search;
+                                self.trigger_search(ctx);
+                            }
+                            HighlightAction::Toast(msg) => {
+                                self.toast_message = Some(msg);
+                            }
+                        }
+                    }
+                }
                 ActiveView::Project(pid) => self.render_project_view(ctx, ui, palette, &pid),
-                ActiveView::Settings => self.render_settings_view(ui, palette),
+                ActiveView::Settings => self.render_settings_view(ctx, ui, palette),
             });
 
         self.render_new_project_modal(ctx, palette);
+        if let Some(toast) =
+            render_edit_project_modal(ctx, &mut self.store, &mut self.project_edit_modal, palette)
+        {
+            self.toast_message = Some(toast);
+        }
     }
 }
