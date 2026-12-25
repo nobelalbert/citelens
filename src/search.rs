@@ -1,0 +1,1224 @@
+use crate::access::{build_institutional_proxy_url, normalize_doi};
+use crate::highlighter::{
+    compute_answer_highlights, extract_question_keywords, strip_html_and_jats,
+};
+use crate::models::{
+    AccessSettings, AccessStatus, JournalArticle, JournalSource, SearchFilters, SearchResponse,
+    SortBy, SourceFetchStat,
+};
+use regex::Regex;
+use reqwest::blocking::Client;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn build_client() -> Result<Client, String> {
+    Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent("CiteLensDesktop/1.0 (mailto:researcher@citelens.local)")
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn normalize_title_key(title: &str) -> String {
+    title
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn compute_credibility(
+    doi: Option<&str>,
+    is_peer_reviewed: bool,
+    citation_count: u32,
+    sources_len: usize,
+    oa_status: AccessStatus,
+) -> (u8, Vec<String>) {
+    let mut score: u16 = 45;
+    let mut badges = Vec::new();
+
+    if doi.is_some() {
+        score += 18;
+        badges.push("DOI Verified".to_string());
+    }
+    if is_peer_reviewed {
+        score += 16;
+        badges.push("Peer-Reviewed".to_string());
+    }
+    if sources_len >= 2 {
+        score += 8;
+        badges.push(format!("Cross-Indexed ({sources_len})"));
+    }
+    if citation_count >= 100 {
+        score += 13;
+        badges.push(format!("Highly Cited ({citation_count})"));
+    } else if citation_count >= 20 {
+        score += 8;
+        badges.push(format!("Cited ({citation_count})"));
+    } else if citation_count > 0 {
+        score += 4;
+    }
+
+    match oa_status {
+        AccessStatus::OpenAccess | AccessStatus::GreenOaFound => {
+            badges.push("Open Access".to_string())
+        }
+        AccessStatus::Subscription | AccessStatus::InstitutionalProxy => {
+            badges.push("Subscription Journal".to_string())
+        }
+        AccessStatus::LocalFile => badges.push("Local Copy".to_string()),
+    }
+
+    (score.min(100) as u8, badges)
+}
+
+fn reconstruct_openalex_abstract(inv: Option<&Value>) -> String {
+    let Some(map) = inv.and_then(|v| v.as_object()) else {
+        return String::new();
+    };
+    let mut max_pos: usize = 0;
+    let mut has_any = false;
+    for positions in map.values() {
+        if let Some(arr) = positions.as_array() {
+            for p in arr {
+                if let Some(idx) = p.as_u64() {
+                    let u = idx as usize;
+                    if u > max_pos {
+                        max_pos = u;
+                    }
+                    has_any = true;
+                }
+            }
+        }
+    }
+    if !has_any || max_pos > 20_000 {
+        return String::new();
+    }
+    let mut words = vec![""; max_pos + 1];
+    for (word, positions) in map {
+        if let Some(arr) = positions.as_array() {
+            for p in arr {
+                if let Some(idx) = p.as_u64() {
+                    let u = idx as usize;
+                    if u < words.len() {
+                        words[u] = word.as_str();
+                    }
+                }
+            }
+        }
+    }
+    words
+        .into_iter()
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn search_openalex(
+    client: &Client,
+    query: &str,
+    settings: &AccessSettings,
+) -> Result<Vec<JournalArticle>, String> {
+    let url = format!(
+        "https://api.openalex.org/works?search={}&per-page=12&filter=type:article|review|preprint",
+        urlencoding::encode(query)
+    );
+    let resp = client.get(&url).send().map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let json: Value = resp.json().map_err(|e| e.to_string())?;
+    let Some(items) = json.get("results").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+
+    let has_proxy = !settings.institutional_proxy_prefix.trim().is_empty();
+    let mut out = Vec::new();
+
+    for w in items {
+        let Some(title) = w.get("title").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if title.is_empty() {
+            continue;
+        }
+        let doi = w
+            .get("doi")
+            .and_then(|v| v.as_str())
+            .map(normalize_doi)
+            .filter(|d| !d.is_empty());
+
+        let abstract_text = reconstruct_openalex_abstract(w.get("abstract_inverted_index"));
+        let source_obj = w.pointer("/primary_location/source");
+        let venue = source_obj
+            .and_then(|s| s.get("display_name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Scholarly Journal (OpenAlex)")
+            .to_string();
+        let publisher = source_obj
+            .and_then(|s| s.get("host_organization_name"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let is_peer_reviewed = source_obj
+            .and_then(|s| s.get("type"))
+            .and_then(|v| v.as_str())
+            == Some("journal")
+            || doi.is_some();
+
+        let is_oa = w
+            .pointer("/open_access/is_oa")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let oa_kind = w
+            .pointer("/open_access/oa_status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let pdf_url = w
+            .pointer("/primary_location/pdf_url")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                if is_oa {
+                    w.pointer("/open_access/oa_url")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            });
+        let landing_url = w
+            .pointer("/primary_location/landing_page_url")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| doi.as_ref().map(|d| format!("https://doi.org/{d}")))
+            .or_else(|| w.get("id").and_then(|v| v.as_str()).map(str::to_string));
+
+        let oa_status = if is_oa {
+            if oa_kind == "green" {
+                AccessStatus::GreenOaFound
+            } else {
+                AccessStatus::OpenAccess
+            }
+        } else if has_proxy {
+            AccessStatus::InstitutionalProxy
+        } else {
+            AccessStatus::Subscription
+        };
+
+        let oa_note = if is_oa {
+            format!("Open Access ({oa_kind}) via OpenAlex")
+        } else if has_proxy {
+            format!(
+                "Subscription journal — Institutional Proxy ready ({})",
+                if settings.institution_name.is_empty() {
+                    "Configured"
+                } else {
+                    &settings.institution_name
+                }
+            )
+        } else {
+            "Paid / subscription journal — click 'Find Legal Access' to check Unpaywall OA or Institutional Proxy"
+                .to_string()
+        };
+
+        let authors = w
+            .get("authorships")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| a.pointer("/author/display_name").and_then(|s| s.as_str()))
+                    .map(str::to_string)
+                    .take(8)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        let concepts = w
+            .get("concepts")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|c| c.get("display_name").and_then(|s| s.as_str()))
+                    .map(str::to_string)
+                    .take(6)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        let year = w
+            .get("publication_year")
+            .and_then(|v| v.as_i64())
+            .map(|y| y as i32);
+        let published_date = w
+            .get("publication_date")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let citation_count = w
+            .get("cited_by_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+
+        let (cred_score, cred_badges) =
+            compute_credibility(doi.as_deref(), is_peer_reviewed, citation_count, 1, oa_status);
+
+        let id = doi
+            .as_ref()
+            .map(|d| format!("doi:{}", d.to_lowercase()))
+            .unwrap_or_else(|| {
+                format!(
+                    "openalex:{}",
+                    w.get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&normalize_title_key(title))
+                )
+            });
+
+        out.push(JournalArticle {
+            id,
+            title: title.to_string(),
+            authors,
+            journal_name: venue,
+            publisher,
+            year,
+            published_date,
+            doi,
+            url: landing_url,
+            pdf_url,
+            oa_status,
+            oa_source_note: Some(oa_note),
+            abstract_text,
+            full_text_excerpt: None,
+            citation_count,
+            is_peer_reviewed,
+            credibility_score: cred_score,
+            credibility_badges: cred_badges,
+            sources: vec![JournalSource::OpenAlex],
+            concepts,
+            auto_highlights: Vec::new(),
+            relevance_score: 0,
+            matched_question: None,
+            local_file_path: None,
+        });
+    }
+
+    Ok(out)
+}
+
+fn search_crossref(
+    client: &Client,
+    query: &str,
+    settings: &AccessSettings,
+) -> Result<Vec<JournalArticle>, String> {
+    let url = format!(
+        "https://api.crossref.org/works?query={}&rows=10&filter=type:journal-article",
+        urlencoding::encode(query)
+    );
+    let resp = client.get(&url).send().map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let json: Value = resp.json().map_err(|e| e.to_string())?;
+    let Some(items) = json.pointer("/message/items").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+
+    let has_proxy = !settings.institutional_proxy_prefix.trim().is_empty();
+    let mut out = Vec::new();
+
+    for item in items {
+        let Some(title) = item
+            .pointer("/title/0")
+            .and_then(|v| v.as_str())
+            .map(strip_html_and_jats)
+        else {
+            continue;
+        };
+        if title.is_empty() {
+            continue;
+        }
+        let doi = item
+            .get("DOI")
+            .and_then(|v| v.as_str())
+            .map(normalize_doi)
+            .filter(|d| !d.is_empty());
+
+        let authors = item
+            .get("author")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| {
+                        if let Some(name) = a.get("name").and_then(|v| v.as_str()) {
+                            return Some(name.to_string());
+                        }
+                        let given = a.get("given").and_then(|v| v.as_str()).unwrap_or("");
+                        let family = a.get("family").and_then(|v| v.as_str()).unwrap_or("");
+                        let full = format!("{given} {family}").trim().to_string();
+                        if full.is_empty() { None } else { Some(full) }
+                    })
+                    .take(8)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        let year = item
+            .pointer("/published/date-parts/0/0")
+            .or_else(|| item.pointer("/issued/date-parts/0/0"))
+            .and_then(|v| v.as_i64())
+            .map(|y| y as i32);
+
+        let publisher = item
+            .get("publisher")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let journal_name = item
+            .pointer("/container-title/0")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| publisher.clone())
+            .unwrap_or_else(|| "Crossref Registered Journal".to_string());
+
+        let abstract_text = item
+            .get("abstract")
+            .and_then(|v| v.as_str())
+            .map(strip_html_and_jats)
+            .unwrap_or_default();
+
+        let has_cc = item
+            .get("license")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter().any(|l| {
+                    l.get("URL")
+                        .and_then(|u| u.as_str())
+                        .map(|s| s.to_lowercase().contains("creativecommons.org"))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+
+        let oa_status = if has_cc {
+            AccessStatus::OpenAccess
+        } else if has_proxy {
+            AccessStatus::InstitutionalProxy
+        } else {
+            AccessStatus::Subscription
+        };
+
+        let citation_count = item
+            .get("is-referenced-by-count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+
+        let (cred_score, cred_badges) =
+            compute_credibility(doi.as_deref(), true, citation_count, 1, oa_status);
+
+        let id = doi
+            .as_ref()
+            .map(|d| format!("doi:{}", d.to_lowercase()))
+            .unwrap_or_else(|| format!("crossref:{}", normalize_title_key(&title)));
+
+        let pub_label = publisher.as_deref().unwrap_or("Crossref Publisher");
+        let oa_note = if has_cc {
+            "Open License (Crossref)".to_string()
+        } else if has_proxy {
+            format!("Publisher journal ({pub_label}) — Institutional Proxy ready")
+        } else {
+            format!("Publisher journal ({pub_label}) — click 'Find Legal Access' for Unpaywall OA or Proxy")
+        };
+
+        let concepts = item
+            .get("subject")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| s.as_str().map(str::to_string))
+                    .take(6)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        out.push(JournalArticle {
+            id,
+            title,
+            authors,
+            journal_name,
+            publisher,
+            year,
+            published_date: None,
+            url: item
+                .get("URL")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| doi.as_ref().map(|d| format!("https://doi.org/{d}"))),
+            pdf_url: None,
+            doi,
+            oa_status,
+            oa_source_note: Some(oa_note),
+            abstract_text,
+            full_text_excerpt: None,
+            citation_count,
+            is_peer_reviewed: true,
+            credibility_score: cred_score,
+            credibility_badges: cred_badges,
+            sources: vec![JournalSource::Crossref],
+            concepts,
+            auto_highlights: Vec::new(),
+            relevance_score: 0,
+            matched_question: None,
+            local_file_path: None,
+        });
+    }
+
+    Ok(out)
+}
+
+fn search_europe_pmc(client: &Client, query: &str) -> Result<Vec<JournalArticle>, String> {
+    let url = format!(
+        "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query={}&format=json&pageSize=10&resultType=core",
+        urlencoding::encode(query)
+    );
+    let resp = client.get(&url).send().map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let json: Value = resp.json().map_err(|e| e.to_string())?;
+    let Some(items) = json.pointer("/resultList/result").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::new();
+    for item in items {
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(strip_html_and_jats)
+            .unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        let doi = item
+            .get("doi")
+            .and_then(|v| v.as_str())
+            .map(normalize_doi)
+            .filter(|d| !d.is_empty());
+
+        let authors = item
+            .get("authorString")
+            .and_then(|v| v.as_str())
+            .map(|s| {
+                s.trim_end_matches('.')
+                    .split(',')
+                    .map(|a| a.trim().to_string())
+                    .filter(|a| !a.is_empty())
+                    .take(8)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let year = item
+            .get("pubYear")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<i32>().ok());
+        let pmcid = item.get("pmcid").and_then(|v| v.as_str());
+        let is_oa = item.get("isOpenAccess").and_then(|v| v.as_str()) == Some("Y") || pmcid.is_some();
+        let oa_status = if is_oa {
+            AccessStatus::OpenAccess
+        } else {
+            AccessStatus::Subscription
+        };
+
+        let pdf_url = pmcid.map(|id| format!("https://europepmc.org/articles/{id}?pdf=render"));
+        let landing_url = pmcid
+            .map(|id| format!("https://europepmc.org/article/PMC/{id}"))
+            .or_else(|| doi.as_ref().map(|d| format!("https://doi.org/{d}")));
+
+        let citation_count = item
+            .get("citedByCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        let (cred_score, cred_badges) =
+            compute_credibility(doi.as_deref(), true, citation_count, 1, oa_status);
+
+        let id = doi
+            .as_ref()
+            .map(|d| format!("doi:{}", d.to_lowercase()))
+            .unwrap_or_else(|| {
+                format!(
+                    "epmc:{}",
+                    item.get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&normalize_title_key(&title))
+                )
+            });
+
+        let concepts = item
+            .pointer("/keywordList/keyword")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|k| k.as_str().map(str::to_string))
+                    .take(6)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        out.push(JournalArticle {
+            id,
+            title,
+            authors,
+            journal_name: item
+                .get("journalTitle")
+                .and_then(|v| v.as_str())
+                .unwrap_or("PubMed / Europe PMC")
+                .to_string(),
+            publisher: None,
+            year,
+            published_date: None,
+            doi,
+            url: landing_url,
+            pdf_url,
+            oa_status,
+            oa_source_note: Some(if is_oa {
+                "Open Access full text via Europe PMC / PubMed Central".to_string()
+            } else {
+                "Peer-reviewed abstract via PubMed / Europe PMC".to_string()
+            }),
+            abstract_text: item
+                .get("abstractText")
+                .and_then(|v| v.as_str())
+                .map(strip_html_and_jats)
+                .unwrap_or_default(),
+            full_text_excerpt: None,
+            citation_count,
+            is_peer_reviewed: true,
+            credibility_score: cred_score,
+            credibility_badges: cred_badges,
+            sources: vec![JournalSource::EuropePmc],
+            concepts,
+            auto_highlights: Vec::new(),
+            relevance_score: 0,
+            matched_question: None,
+            local_file_path: None,
+        });
+    }
+
+    Ok(out)
+}
+
+fn search_arxiv(client: &Client, query: &str) -> Result<Vec<JournalArticle>, String> {
+    let url = format!(
+        "https://export.arxiv.org/api/query?search_query=all:{}&start=0&max_results=8",
+        urlencoding::encode(query)
+    );
+    let resp = client.get(&url).send().map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let xml = resp.text().map_err(|e| e.to_string())?;
+
+    let entry_re = Regex::new(r"(?s)<entry>(.*?)</entry>").unwrap();
+    let title_re = Regex::new(r"(?s)<title[^>]*>(.*?)</title>").unwrap();
+    let summary_re = Regex::new(r"(?s)<summary[^>]*>(.*?)</summary>").unwrap();
+    let id_re = Regex::new(r"(?s)<id[^>]*>(.*?)</id>").unwrap();
+    let pub_re = Regex::new(r"(?s)<published[^>]*>(.*?)</published>").unwrap();
+    let doi_re = Regex::new(r"(?s)<arxiv:doi[^>]*>(.*?)</arxiv:doi>").unwrap();
+    let jref_re = Regex::new(r"(?s)<arxiv:journal_ref[^>]*>(.*?)</arxiv:journal_ref>").unwrap();
+    let author_re = Regex::new(r"(?s)<author>\s*<name>(.*?)</name>").unwrap();
+    let cat_re = Regex::new(r#"<category[^>]+term="([^"]+)""#).unwrap();
+
+    let mut out = Vec::new();
+    for cap in entry_re.captures_iter(&xml) {
+        let entry = &cap[1];
+        let title = title_re
+            .captures(entry)
+            .map(|c| strip_html_and_jats(&c[1]))
+            .unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        let abstract_text = summary_re
+            .captures(entry)
+            .map(|c| strip_html_and_jats(&c[1]))
+            .unwrap_or_default();
+        let id_url = id_re
+            .captures(entry)
+            .map(|c| strip_html_and_jats(&c[1]))
+            .unwrap_or_default();
+        let published = pub_re
+            .captures(entry)
+            .map(|c| strip_html_and_jats(&c[1]))
+            .unwrap_or_default();
+        let year = published.get(0..4).and_then(|s| s.parse::<i32>().ok());
+        let doi = doi_re
+            .captures(entry)
+            .map(|c| normalize_doi(&strip_html_and_jats(&c[1])))
+            .filter(|d| !d.is_empty());
+        let journal_ref = jref_re
+            .captures(entry)
+            .map(|c| strip_html_and_jats(&c[1]))
+            .filter(|s| !s.is_empty());
+
+        let authors: Vec<String> = author_re
+            .captures_iter(entry)
+            .map(|c| strip_html_and_jats(&c[1]))
+            .filter(|a| !a.is_empty())
+            .take(8)
+            .collect();
+        let concepts: Vec<String> = cat_re
+            .captures_iter(entry)
+            .map(|c| c[1].to_string())
+            .take(5)
+            .collect();
+
+        let pdf_url = if !id_url.is_empty() {
+            Some(format!("{}.pdf", id_url.replace("/abs/", "/pdf/")))
+        } else {
+            None
+        };
+        let is_peer_reviewed = journal_ref.is_some() || doi.is_some();
+        let (cred_score, mut cred_badges) = compute_credibility(
+            doi.as_deref(),
+            is_peer_reviewed,
+            0,
+            1,
+            AccessStatus::OpenAccess,
+        );
+        if !is_peer_reviewed {
+            cred_badges.push("Preprint".to_string());
+        }
+
+        let id = doi
+            .as_ref()
+            .map(|d| format!("doi:{}", d.to_lowercase()))
+            .unwrap_or_else(|| format!("arxiv:{}", if id_url.is_empty() { normalize_title_key(&title) } else { id_url.clone() }));
+
+        out.push(JournalArticle {
+            id,
+            title,
+            authors,
+            journal_name: journal_ref.unwrap_or_else(|| "arXiv (Cornell University)".to_string()),
+            publisher: Some("arXiv".to_string()),
+            year,
+            published_date: published.get(0..10).map(str::to_string),
+            doi,
+            url: if id_url.is_empty() { None } else { Some(id_url) },
+            pdf_url,
+            oa_status: AccessStatus::OpenAccess,
+            oa_source_note: Some("Open Access PDF via arXiv".to_string()),
+            abstract_text,
+            full_text_excerpt: None,
+            citation_count: 0,
+            is_peer_reviewed,
+            credibility_score: cred_score,
+            credibility_badges: cred_badges,
+            sources: vec![JournalSource::Arxiv],
+            concepts,
+            auto_highlights: Vec::new(),
+            relevance_score: 0,
+            matched_question: None,
+            local_file_path: None,
+        });
+    }
+
+    Ok(out)
+}
+
+fn search_elsevier_authorized(
+    client: &Client,
+    query: &str,
+    settings: &AccessSettings,
+) -> Result<Vec<JournalArticle>, String> {
+    let key = settings.elsevier_api_key.trim();
+    if key.is_empty() {
+        return Ok(Vec::new());
+    }
+    let url = format!(
+        "https://api.elsevier.com/content/search/sciencedirect?query={}&count=8",
+        urlencoding::encode(query)
+    );
+    let resp = client
+        .get(&url)
+        .header("X-ELS-APIKey", key)
+        .header("Accept", "application/json")
+        .send()
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let json: Value = resp.json().map_err(|e| e.to_string())?;
+    let Some(entries) = json
+        .pointer("/search-results/entry")
+        .and_then(|v| v.as_array())
+    else {
+        return Ok(Vec::new());
+    };
+
+    let has_proxy = !settings.institutional_proxy_prefix.trim().is_empty();
+    let mut out = Vec::new();
+    for e in entries {
+        let Some(title) = e.get("dc:title").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if title.is_empty() {
+            continue;
+        }
+        let doi = e
+            .get("prism:doi")
+            .and_then(|v| v.as_str())
+            .map(normalize_doi)
+            .filter(|d| !d.is_empty());
+        let year = e
+            .get("prism:coverDate")
+            .and_then(|v| v.as_str())
+            .and_then(|d| d.get(0..4))
+            .and_then(|y| y.parse::<i32>().ok());
+        let is_oa = e.get("openaccess").and_then(|v| v.as_bool()).unwrap_or(false);
+        let oa_status = if is_oa {
+            AccessStatus::OpenAccess
+        } else if has_proxy {
+            AccessStatus::InstitutionalProxy
+        } else {
+            AccessStatus::Subscription
+        };
+        let (cred_score, mut cred_badges) =
+            compute_credibility(doi.as_deref(), true, 0, 1, oa_status);
+        cred_badges.push("Elsevier API".to_string());
+
+        let id = doi
+            .as_ref()
+            .map(|d| format!("doi:{}", d.to_lowercase()))
+            .unwrap_or_else(|| format!("elsevier:{}", normalize_title_key(title)));
+
+        out.push(JournalArticle {
+            id,
+            title: title.to_string(),
+            authors: e
+                .get("dc:creator")
+                .and_then(|v| v.as_str())
+                .map(|a| vec![a.to_string()])
+                .unwrap_or_default(),
+            journal_name: e
+                .get("prism:publicationName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Elsevier ScienceDirect")
+                .to_string(),
+            publisher: Some("Elsevier".to_string()),
+            year,
+            published_date: None,
+            url: doi
+                .as_ref()
+                .map(|d| format!("https://doi.org/{d}"))
+                .or_else(|| e.get("prism:url").and_then(|v| v.as_str()).map(str::to_string)),
+            pdf_url: None,
+            doi,
+            oa_status,
+            oa_source_note: Some("Retrieved via authorized Elsevier ScienceDirect API key".to_string()),
+            abstract_text: e
+                .get("dc:description")
+                .and_then(|v| v.as_str())
+                .map(strip_html_and_jats)
+                .unwrap_or_default(),
+            full_text_excerpt: None,
+            citation_count: 0,
+            is_peer_reviewed: true,
+            credibility_score: cred_score,
+            credibility_badges: cred_badges,
+            sources: vec![JournalSource::Elsevier],
+            concepts: Vec::new(),
+            auto_highlights: Vec::new(),
+            relevance_score: 0,
+            matched_question: None,
+            local_file_path: None,
+        });
+    }
+    Ok(out)
+}
+
+fn search_springer_authorized(
+    client: &Client,
+    query: &str,
+    settings: &AccessSettings,
+) -> Result<Vec<JournalArticle>, String> {
+    let key = settings.springer_api_key.trim();
+    if key.is_empty() {
+        return Ok(Vec::new());
+    }
+    let url = format!(
+        "https://api.springernature.com/meta/v2/json?q={}&p=8&api_key={}",
+        urlencoding::encode(query),
+        urlencoding::encode(key)
+    );
+    let resp = client.get(&url).send().map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let json: Value = resp.json().map_err(|e| e.to_string())?;
+    let Some(records) = json.get("records").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+
+    let has_proxy = !settings.institutional_proxy_prefix.trim().is_empty();
+    let mut out = Vec::new();
+    for r in records {
+        let Some(title) = r.get("title").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if title.is_empty() {
+            continue;
+        }
+        let doi = r
+            .get("doi")
+            .and_then(|v| v.as_str())
+            .map(normalize_doi)
+            .filter(|d| !d.is_empty());
+        let year = r
+            .get("publicationDate")
+            .and_then(|v| v.as_str())
+            .and_then(|d| d.get(0..4))
+            .and_then(|y| y.parse::<i32>().ok());
+        let is_oa = r.get("openaccess").and_then(|v| v.as_str()) == Some("true");
+        let oa_status = if is_oa {
+            AccessStatus::OpenAccess
+        } else if has_proxy {
+            AccessStatus::InstitutionalProxy
+        } else {
+            AccessStatus::Subscription
+        };
+        let (cred_score, mut cred_badges) =
+            compute_credibility(doi.as_deref(), true, 0, 1, oa_status);
+        cred_badges.push("Springer Nature API".to_string());
+
+        let id = doi
+            .as_ref()
+            .map(|d| format!("doi:{}", d.to_lowercase()))
+            .unwrap_or_else(|| format!("springer:{}", normalize_title_key(title)));
+
+        out.push(JournalArticle {
+            id,
+            title: title.to_string(),
+            authors: r
+                .get("creators")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| c.get("creator").and_then(|s| s.as_str()))
+                        .map(str::to_string)
+                        .take(8)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            journal_name: r
+                .get("publicationName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Springer Nature")
+                .to_string(),
+            publisher: Some(
+                r.get("publisher")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Springer Nature")
+                    .to_string(),
+            ),
+            year,
+            published_date: None,
+            url: r
+                .pointer("/url/0/value")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| doi.as_ref().map(|d| format!("https://doi.org/{d}"))),
+            pdf_url: None,
+            doi,
+            oa_status,
+            oa_source_note: Some("Retrieved via authorized Springer Nature Meta API key".to_string()),
+            abstract_text: r
+                .get("abstract")
+                .and_then(|v| v.as_str())
+                .map(strip_html_and_jats)
+                .unwrap_or_default(),
+            full_text_excerpt: None,
+            citation_count: 0,
+            is_peer_reviewed: true,
+            credibility_score: cred_score,
+            credibility_badges: cred_badges,
+            sources: vec![JournalSource::Springer],
+            concepts: Vec::new(),
+            auto_highlights: Vec::new(),
+            relevance_score: 0,
+            matched_question: None,
+            local_file_path: None,
+        });
+    }
+    Ok(out)
+}
+
+fn merge_articles(incoming: Vec<JournalArticle>) -> Vec<JournalArticle> {
+    let mut by_key: HashMap<String, JournalArticle> = HashMap::new();
+
+    for art in incoming {
+        let key = art
+            .doi
+            .as_ref()
+            .map(|d| format!("doi:{}", d.to_lowercase()))
+            .unwrap_or_else(|| format!("title:{}", normalize_title_key(&art.title)));
+
+        if let Some(existing) = by_key.get_mut(&key) {
+            let mut src_set: HashSet<JournalSource> = existing.sources.iter().copied().collect();
+            for s in &art.sources {
+                if src_set.insert(*s) {
+                    existing.sources.push(*s);
+                }
+            }
+            if art.abstract_text.len() > existing.abstract_text.len() {
+                existing.abstract_text = art.abstract_text;
+            }
+            if existing.doi.is_none() {
+                existing.doi = art.doi;
+            }
+            if existing.publisher.is_none() {
+                existing.publisher = art.publisher;
+            }
+            if existing.year.is_none() {
+                existing.year = art.year;
+            }
+            if existing.url.is_none() {
+                existing.url = art.url;
+            }
+            if existing.pdf_url.is_none() && art.pdf_url.is_some() {
+                existing.pdf_url = art.pdf_url;
+                existing.oa_source_note = art.oa_source_note;
+            }
+            if art.authors.len() > existing.authors.len() {
+                existing.authors = art.authors;
+            }
+            existing.citation_count = existing.citation_count.max(art.citation_count);
+            existing.is_peer_reviewed |= art.is_peer_reviewed;
+            if matches!(art.oa_status, AccessStatus::OpenAccess | AccessStatus::GreenOaFound)
+                && !matches!(existing.oa_status, AccessStatus::OpenAccess)
+            {
+                existing.oa_status = art.oa_status;
+            }
+            for c in art.concepts {
+                if !existing.concepts.contains(&c) && existing.concepts.len() < 8 {
+                    existing.concepts.push(c);
+                }
+            }
+            let (cred_score, cred_badges) = compute_credibility(
+                existing.doi.as_deref(),
+                existing.is_peer_reviewed,
+                existing.citation_count,
+                existing.sources.len(),
+                existing.oa_status,
+            );
+            existing.credibility_score = cred_score;
+            existing.credibility_badges = cred_badges;
+        } else {
+            by_key.insert(key, art);
+        }
+    }
+
+    by_key.into_values().collect()
+}
+
+pub fn run_federated_scholarly_search(
+    question: &str,
+    filters: &SearchFilters,
+    settings: &AccessSettings,
+    local_articles: &[JournalArticle],
+) -> SearchResponse {
+    let started = Instant::now();
+    let trimmed_q = question.trim();
+    let extracted_keywords = extract_question_keywords(trimmed_q);
+    let query_string = if extracted_keywords.is_empty() {
+        trimmed_q.to_string()
+    } else {
+        extracted_keywords.join(" ")
+    };
+
+    let enabled: HashSet<JournalSource> = settings.enabled_sources.iter().copied().collect();
+    let mut source_stats = Vec::new();
+    let mut combined = Vec::new();
+
+    // Run all scholarly API queries in parallel OS threads for maximum speed!
+    let results_by_source: Vec<(JournalSource, Result<Vec<JournalArticle>, String>)> =
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+
+            if enabled.contains(&JournalSource::OpenAlex) {
+                let q = query_string.clone();
+                handles.push(scope.spawn(move || {
+                    let res = build_client().and_then(|c| search_openalex(&c, &q, settings));
+                    (JournalSource::OpenAlex, res)
+                }));
+            }
+            if enabled.contains(&JournalSource::Crossref) {
+                let q = query_string.clone();
+                handles.push(scope.spawn(move || {
+                    let res = build_client().and_then(|c| search_crossref(&c, &q, settings));
+                    (JournalSource::Crossref, res)
+                }));
+            }
+            if enabled.contains(&JournalSource::EuropePmc) {
+                let q = query_string.clone();
+                handles.push(scope.spawn(move || {
+                    let res = build_client().and_then(|c| search_europe_pmc(&c, &q));
+                    (JournalSource::EuropePmc, res)
+                }));
+            }
+            if enabled.contains(&JournalSource::Arxiv) {
+                let q = query_string.clone();
+                handles.push(scope.spawn(move || {
+                    let res = build_client().and_then(|c| search_arxiv(&c, &q));
+                    (JournalSource::Arxiv, res)
+                }));
+            }
+            if !settings.elsevier_api_key.trim().is_empty() {
+                let q = query_string.clone();
+                handles.push(scope.spawn(move || {
+                    let res =
+                        build_client().and_then(|c| search_elsevier_authorized(&c, &q, settings));
+                    (JournalSource::Elsevier, res)
+                }));
+            }
+            if !settings.springer_api_key.trim().is_empty() {
+                let q = query_string.clone();
+                handles.push(scope.spawn(move || {
+                    let res =
+                        build_client().and_then(|c| search_springer_authorized(&c, &q, settings));
+                    (JournalSource::Springer, res)
+                }));
+            }
+
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
+
+    for (src, outcome) in results_by_source {
+        match outcome {
+            Ok(items) => {
+                source_stats.push(SourceFetchStat {
+                    source: src,
+                    count: items.len(),
+                    ok: true,
+                    message: None,
+                });
+                combined.extend(items);
+            }
+            Err(err) => {
+                source_stats.push(SourceFetchStat {
+                    source: src,
+                    count: 0,
+                    ok: false,
+                    message: Some(err),
+                });
+            }
+        }
+    }
+
+    // Include matching locally imported subscribed PDFs / BibTeX / RIS papers
+    if !local_articles.is_empty() && !extracted_keywords.is_empty() {
+        let matched_local: Vec<JournalArticle> = local_articles
+            .iter()
+            .filter(|a| {
+                let hay = format!(
+                    "{} {} {}",
+                    a.title,
+                    a.abstract_text,
+                    a.concepts.join(" ")
+                )
+                .to_lowercase();
+                extracted_keywords.iter().any(|kw| hay.contains(kw))
+            })
+            .cloned()
+            .collect();
+        if !matched_local.is_empty() {
+            source_stats.push(SourceFetchStat {
+                source: JournalSource::LocalImport,
+                count: matched_local.len(),
+                ok: true,
+                message: None,
+            });
+            combined.extend(matched_local);
+        }
+    }
+
+    let mut merged = merge_articles(combined);
+
+    if let Some(y_from) = filters.year_from {
+        merged.retain(|a| a.year.map(|y| y >= y_from).unwrap_or(true));
+    }
+    if let Some(y_to) = filters.year_to {
+        merged.retain(|a| a.year.map(|y| y <= y_to).unwrap_or(true));
+    }
+    if filters.open_access_only {
+        merged.retain(|a| {
+            matches!(
+                a.oa_status,
+                AccessStatus::OpenAccess | AccessStatus::GreenOaFound | AccessStatus::LocalFile
+            )
+        });
+    }
+
+    // Compute Answer Highlights + Relevance Score for every journal
+    for art in &mut merged {
+        let text = if !art.abstract_text.is_empty() {
+            art.abstract_text.as_str()
+        } else {
+            art.full_text_excerpt.as_deref().unwrap_or("")
+        };
+        let (highlights, answer_score) = compute_answer_highlights(trimmed_q, text, 2);
+
+        let title_lower = art.title.to_lowercase();
+        let title_hits = extracted_keywords
+            .iter()
+            .filter(|kw| title_lower.contains(kw.as_str()))
+            .count();
+        let title_score = if !extracted_keywords.is_empty() {
+            (title_hits as f32 / extracted_keywords.len() as f32) * 45.0
+        } else {
+            20.0
+        };
+        let abstract_bonus = if text.len() > 80 { 15.0 } else { 0.0 };
+        let cred_bonus = art.credibility_score as f32 * 0.2;
+        let relevance = (title_score + answer_score as f32 * 0.45 + abstract_bonus + cred_bonus)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+
+        if art.oa_status == AccessStatus::Subscription
+            && build_institutional_proxy_url(art.url.as_deref(), art.doi.as_deref(), settings)
+                .is_some()
+        {
+            art.oa_status = AccessStatus::InstitutionalProxy;
+        }
+
+        art.auto_highlights = highlights;
+        art.relevance_score = relevance;
+        art.matched_question = Some(trimmed_q.to_string());
+    }
+
+    match filters.sort_by {
+        SortBy::Citations => merged.sort_by(|a, b| b.citation_count.cmp(&a.citation_count)),
+        SortBy::Newest => merged.sort_by(|a, b| b.year.unwrap_or(0).cmp(&a.year.unwrap_or(0))),
+        SortBy::Relevance => merged.sort_by(|a, b| {
+            let a_boost: u16 = if a.auto_highlights.is_empty() { 0 } else { 12 };
+            let b_boost: u16 = if b.auto_highlights.is_empty() { 0 } else { 12 };
+            (b.relevance_score as u16 + b_boost).cmp(&(a.relevance_score as u16 + a_boost))
+        }),
+    }
+
+    merged.truncate(30);
+
+    SearchResponse {
+        question: trimmed_q.to_string(),
+        extracted_keywords,
+        results: merged,
+        source_stats,
+        took_ms: started.elapsed().as_millis(),
+    }
+}

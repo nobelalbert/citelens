@@ -1,0 +1,27 @@
+[package]
+name = "citelens"
+version = "1.0.0"
+edition = "2021"
+description = "Fast pure-Rust Windows desktop app for scholarly question search, answer highlighting, bookmarking, and project-organized journal research."
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+egui = "0.31"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1"
+flate2 = "1"
+rfd = "0.15"
+open = "5"
+directories = "5"
+urlencoding = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
