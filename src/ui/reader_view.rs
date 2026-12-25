@@ -8,6 +8,36 @@ use crate::models::{
 use crate::storage::WorkspaceStore;
 use crate::ui::theme::{parse_hex_color, render_pill, Palette};
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
+use std::collections::hash_map::DefaultHasher;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+const MAX_READER_DISPLAY_CHARS: usize = 35_000;
+const MAX_SPANS_PER_NEEDLE: usize = 20;
+const MAX_TOTAL_SPANS: usize = 400;
+
+#[derive(Clone)]
+struct CachedReaderGalley {
+    article_id: String,
+    text_hash: u64,
+    text_len: usize,
+    wrap_width_bits: u32,
+    font_size_bits: u32,
+    ppp_bits: u32,
+    dark_mode: bool,
+    highlights_hash: u64,
+    galley: Arc<egui::Galley>,
+}
+
+impl fmt::Debug for CachedReaderGalley {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedReaderGalley")
+            .field("article_id", &self.article_id)
+            .field("text_len", &self.text_len)
+            .finish()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReaderTab {
@@ -26,12 +56,15 @@ pub struct ReaderViewState {
     pub assign_project_id: String,
     pub assign_subcat: String,
     pub bookmark_category: String,
+    pub show_new_bm_category: bool,
+    pub new_bm_category_inline: String,
     pub active_selection_text: Option<String>,
     pub popup_pos: Option<egui::Pos2>,
     pub show_selection_popup: bool,
     pub popup_also_bookmark: bool,
     pub custom_highlight_text: String,
     pub reader_font_size: f32,
+    cached_galley: Option<CachedReaderGalley>,
 }
 
 impl Default for ReaderViewState {
@@ -45,13 +78,16 @@ impl Default for ReaderViewState {
             highlight_note_input: String::new(),
             assign_project_id: String::new(),
             assign_subcat: String::new(),
-            bookmark_category: "Primary Citations".to_string(),
+            bookmark_category: "General".to_string(),
+            show_new_bm_category: false,
+            new_bm_category_inline: String::new(),
             active_selection_text: None,
             popup_pos: None,
             show_selection_popup: false,
             popup_also_bookmark: false,
             custom_highlight_text: String::new(),
             reader_font_size: 13.5,
+            cached_galley: None,
         }
     }
 }
@@ -72,6 +108,27 @@ fn normalize_passage(text: &str) -> String {
         .to_lowercase()
 }
 
+fn cap_reader_display_text(raw: String) -> String {
+    if raw.chars().count() <= MAX_READER_DISPLAY_CHARS {
+        return raw;
+    }
+    let cutoff_byte = raw
+        .char_indices()
+        .nth(MAX_READER_DISPLAY_CHARS)
+        .map(|(idx, _)| idx)
+        .unwrap_or(raw.len());
+    let prefix = &raw[..cutoff_byte];
+    let clean_end = prefix
+        .rfind(|c: char| c.is_whitespace())
+        .filter(|&pos| pos + 200 >= prefix.len())
+        .unwrap_or(prefix.len());
+    format!(
+        "{}\n\n[Note: Full paper text truncated at {} characters in the in-app reader for smooth performance. Use \"Open Legal PDF\" or \"Publisher / DOI\" above to view the complete document.]",
+        prefix[..clean_end].trim_end(),
+        MAX_READER_DISPLAY_CHARS
+    )
+}
+
 fn build_full_paper_display_text(article: &JournalArticle) -> String {
     if !article.full_text_sections.is_empty() {
         let mut parts = Vec::new();
@@ -85,7 +142,7 @@ fn build_full_paper_display_text(article: &JournalArticle) -> String {
             }
         }
         if !parts.is_empty() {
-            return parts.join("\n\n");
+            return cap_reader_display_text(parts.join("\n\n"));
         }
     }
 
@@ -99,15 +156,17 @@ fn build_full_paper_display_text(article: &JournalArticle) -> String {
         if !abs.is_empty() {
             let prefix: String = abs.chars().take(48).collect();
             if !excerpt.contains(&prefix) {
-                return format!("=== ABSTRACT ===\n{abs}\n\n=== FULL TEXT ===\n{excerpt}");
+                return cap_reader_display_text(format!(
+                    "=== ABSTRACT ===\n{abs}\n\n=== FULL TEXT ===\n{excerpt}"
+                ));
             }
         }
-        return excerpt.to_string();
+        return cap_reader_display_text(excerpt.to_string());
     }
 
     let abs = article.abstract_text.trim();
     if !abs.is_empty() {
-        format!("=== ABSTRACT ===\n{abs}")
+        cap_reader_display_text(format!("=== ABSTRACT ===\n{abs}"))
     } else {
         String::new()
     }
@@ -120,6 +179,92 @@ enum SpanStyle {
     Auto,
 }
 
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+fn hash_highlights(
+    user_highlights: &[UserHighlight],
+    auto_highlights: &[AutoHighlightSpan],
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    user_highlights.len().hash(&mut h);
+    for uh in user_highlights {
+        uh.text.hash(&mut h);
+        std::mem::discriminant(&uh.color).hash(&mut h);
+    }
+    auto_highlights.len().hash(&mut h);
+    for ah in auto_highlights {
+        ah.text.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn collect_needle_spans(
+    text: &str,
+    lower_text: &str,
+    needle_raw: &str,
+    min_len: usize,
+    priority: u8,
+    style: SpanStyle,
+    spans: &mut Vec<(usize, usize, u8, SpanStyle)>,
+) {
+    if spans.len() >= MAX_TOTAL_SPANS {
+        return;
+    }
+    let needle = needle_raw.trim();
+    if needle.len() < min_len {
+        return;
+    }
+    let needle_lower = needle.to_ascii_lowercase();
+    if needle_lower.is_empty() {
+        return;
+    }
+
+    let mut search_from = 0usize;
+    let mut matched_for_needle = 0usize;
+
+    while search_from < lower_text.len()
+        && matched_for_needle < MAX_SPANS_PER_NEEDLE
+        && spans.len() < MAX_TOTAL_SPANS
+    {
+        if !lower_text.is_char_boundary(search_from) {
+            search_from = next_char_boundary(lower_text, search_from);
+            if search_from >= lower_text.len() {
+                break;
+            }
+        }
+        let Some(rel) = lower_text[search_from..].find(&needle_lower) else {
+            break;
+        };
+        let start = search_from + rel;
+        let end = start.saturating_add(needle_lower.len());
+        if end <= text.len() && text.is_char_boundary(start) && text.is_char_boundary(end) {
+            spans.push((start, end, priority, style));
+            matched_for_needle += 1;
+        }
+        let next_pos = if end > search_from {
+            next_char_boundary(lower_text, end)
+        } else {
+            next_char_boundary(lower_text, search_from.saturating_add(1))
+        };
+        if next_pos <= search_from || next_pos >= lower_text.len() {
+            break;
+        }
+        search_from = next_pos;
+    }
+}
+
 fn build_reader_layout_job(
     text: &str,
     wrap_width: f32,
@@ -129,7 +274,11 @@ fn build_reader_layout_job(
     auto_highlights: &[AutoHighlightSpan],
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = wrap_width;
+    job.wrap.max_width = if wrap_width.is_finite() && wrap_width > 24.0 {
+        wrap_width
+    } else {
+        600.0
+    };
 
     if text.is_empty() {
         return job;
@@ -142,14 +291,17 @@ fn build_reader_layout_job(
     // 1. Heading lines (`=== ... ===`)
     let mut cursor = 0usize;
     for line in text.split('\n') {
+        if spans.len() >= MAX_TOTAL_SPANS {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.starts_with("=== ") && trimmed.ends_with(" ===") && trimmed.len() > 8 {
-            let end = cursor + line.len();
-            if text.is_char_boundary(cursor) && text.is_char_boundary(end) {
+            let end = cursor.saturating_add(line.len());
+            if end <= text.len() && text.is_char_boundary(cursor) && text.is_char_boundary(end) {
                 spans.push((cursor, end, 3, SpanStyle::Heading));
             }
         }
-        cursor += line.len() + 1;
+        cursor = cursor.saturating_add(line.len()).saturating_add(1);
     }
 
     // ASCII-lowercase keeps identical byte lengths and UTF-8 char boundaries for safe slicing
@@ -157,59 +309,49 @@ fn build_reader_layout_job(
 
     // 2. Auto-highlight spans
     for ah in auto_highlights {
-        let needle = ah.text.trim();
-        if needle.len() < 4 {
-            continue;
-        }
-        let needle_lower = needle.to_ascii_lowercase();
-        let mut search_from = 0usize;
-        while let Some(rel) = lower_text[search_from..].find(&needle_lower) {
-            let start = search_from + rel;
-            let end = start + needle_lower.len();
-            if end <= text.len() && text.is_char_boundary(start) && text.is_char_boundary(end) {
-                spans.push((start, end, 1, SpanStyle::Auto));
-            }
-            search_from = end.max(search_from + 1);
-            if search_from >= lower_text.len() {
-                break;
-            }
-        }
+        collect_needle_spans(
+            text,
+            &lower_text,
+            &ah.text,
+            4,
+            1,
+            SpanStyle::Auto,
+            &mut spans,
+        );
     }
 
     // 3. User-saved highlights (override auto highlights)
     for uh in user_highlights {
-        let needle = uh.text.trim();
-        if needle.len() < 3 {
-            continue;
-        }
-        let needle_lower = needle.to_ascii_lowercase();
-        let mut search_from = 0usize;
-        while let Some(rel) = lower_text[search_from..].find(&needle_lower) {
-            let start = search_from + rel;
-            let end = start + needle_lower.len();
-            if end <= text.len() && text.is_char_boundary(start) && text.is_char_boundary(end) {
-                spans.push((start, end, 2, SpanStyle::User(uh.color)));
-            }
-            search_from = end.max(search_from + 1);
-            if search_from >= lower_text.len() {
-                break;
-            }
-        }
+        collect_needle_spans(
+            text,
+            &lower_text,
+            &uh.text,
+            3,
+            2,
+            SpanStyle::User(uh.color),
+            &mut spans,
+        );
     }
+
+    // Sort spans by start offset for an O(S log S) sweep-line pass
+    spans.sort_unstable_by_key(|&(s, e, _, _)| (s, e));
 
     // Collect all unique sorted boundary offsets
     let mut bounds: Vec<usize> = Vec::with_capacity(spans.len() * 2 + 2);
     bounds.push(0);
     bounds.push(text.len());
-    for (s, e, _, _) in &spans {
-        bounds.push(*s);
-        bounds.push(*e);
+    for &(s, e, _, _) in &spans {
+        bounds.push(s);
+        bounds.push(e);
     }
     bounds.sort_unstable();
     bounds.dedup();
 
     let body_font = egui::FontId::proportional(font_size);
     let heading_font = egui::FontId::proportional(font_size + 1.5);
+
+    let mut span_idx = 0usize;
+    let mut active: Vec<(usize, u8, SpanStyle)> = Vec::new();
 
     for pair in bounds.windows(2) {
         let a = pair[0];
@@ -218,9 +360,18 @@ fn build_reader_layout_job(
             continue;
         }
 
+        while span_idx < spans.len() && spans[span_idx].0 <= a {
+            let (_, e, prio, style) = spans[span_idx];
+            if e > a {
+                active.push((e, prio, style));
+            }
+            span_idx += 1;
+        }
+        active.retain(|&(e, _, _)| e > a);
+
         let mut best: Option<(u8, SpanStyle)> = None;
-        for &(s, e, prio, style) in &spans {
-            if s <= a && b <= e {
+        for &(e, prio, style) in &active {
+            if b <= e {
                 match best {
                     None => best = Some((prio, style)),
                     Some((cur_prio, _)) if prio > cur_prio => best = Some((prio, style)),
@@ -639,6 +790,52 @@ pub fn render_reader_pane(
                                         "Moved bookmark to '{}'.",
                                         state.bookmark_category
                                     )));
+                                }
+
+                                if ui
+                                    .small_button(if state.show_new_bm_category {
+                                        "Close"
+                                    } else {
+                                        "+ Category"
+                                    })
+                                    .on_hover_text("Create a new bookmark citation category")
+                                    .clicked()
+                                {
+                                    state.show_new_bm_category = !state.show_new_bm_category;
+                                }
+
+                                if state.show_new_bm_category {
+                                    let edit = ui.add_sized(
+                                        [135.0, 22.0],
+                                        egui::TextEdit::singleline(
+                                            &mut state.new_bm_category_inline,
+                                        )
+                                        .hint_text("Category name..."),
+                                    );
+                                    let enter_add = edit.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    let trimmed_new = state.new_bm_category_inline.trim().to_string();
+                                    let clicked_add = ui
+                                        .add_enabled(
+                                            !trimmed_new.is_empty(),
+                                            egui::Button::new(RichText::new("Add").size(11.5)),
+                                        )
+                                        .clicked();
+                                    if (enter_add || clicked_add) && !trimmed_new.is_empty() {
+                                        store.add_bookmark_category(&trimmed_new);
+                                        state.bookmark_category = trimmed_new.clone();
+                                        if is_bookmarked {
+                                            store.set_bookmark_category(
+                                                &article.id,
+                                                &trimmed_new,
+                                            );
+                                        }
+                                        state.new_bm_category_inline.clear();
+                                        state.show_new_bm_category = false;
+                                        actions.push(ReaderAction::Toast(format!(
+                                            "Created bookmark category '{trimmed_new}'."
+                                        )));
+                                    }
                                 }
 
                                 let bm_btn_label = if is_bookmarked {
@@ -1194,11 +1391,34 @@ fn render_full_paper_mode(
         ui.add_space(6.0);
     }
 
-    // Read-only selectable TextEdit with custom highlight layouter
+    // Read-only selectable TextEdit with cached highlight layouter (avoids re-shaping on 60fps repaints)
     let font_size = state.reader_font_size;
     let auto_highlights = &article.auto_highlights;
+    let highlights_hash = hash_highlights(user_highlights, auto_highlights);
+    let article_id = article.id.as_str();
+    let cached_galley = &mut state.cached_galley;
 
     let mut layouter = |ui: &egui::Ui, string: &str, wrap_width: f32| {
+        let text_hash = hash_str(string);
+        let text_len = string.len();
+        let wrap_width_bits = (wrap_width * 2.0).round().to_bits();
+        let font_size_bits = font_size.to_bits();
+        let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+
+        if let Some(cached) = cached_galley.as_ref() {
+            if cached.article_id == article_id
+                && cached.text_hash == text_hash
+                && cached.text_len == text_len
+                && cached.wrap_width_bits == wrap_width_bits
+                && cached.font_size_bits == font_size_bits
+                && cached.ppp_bits == ppp_bits
+                && cached.dark_mode == palette.dark
+                && cached.highlights_hash == highlights_hash
+            {
+                return Arc::clone(&cached.galley);
+            }
+        }
+
         let job = build_reader_layout_job(
             string,
             wrap_width,
@@ -1207,7 +1427,19 @@ fn render_full_paper_mode(
             user_highlights,
             auto_highlights,
         );
-        ui.fonts(|f| f.layout_job(job))
+        let galley = ui.fonts(|f| f.layout_job(job));
+        *cached_galley = Some(CachedReaderGalley {
+            article_id: article_id.to_string(),
+            text_hash,
+            text_len,
+            wrap_width_bits,
+            font_size_bits,
+            ppp_bits,
+            dark_mode: palette.dark,
+            highlights_hash,
+            galley: Arc::clone(&galley),
+        });
+        galley
     };
 
     let output = egui::Frame::NONE
@@ -1246,11 +1478,16 @@ fn render_full_paper_mode(
         }
     }
 
+    // IMPORTANT: Evaluate `has_focus()` BEFORE acquiring `ctx.data_mut` write lock!
+    // Calling `output.response.has_focus()` inside `ctx.data_mut` attempts a nested read lock
+    // on `egui::Context`'s Memory RwLock on the same thread, causing an instant deadlock!
+    let editor_has_focus = output.response.has_focus();
+
     // Store live selection for the backup inline bar
     ctx.data_mut(|d| {
         if let Some(sel) = &current_selection {
             d.insert_temp(pending_sel_key, sel.clone());
-        } else if output.response.has_focus() {
+        } else if editor_has_focus {
             d.remove::<String>(pending_sel_key);
         }
     });
@@ -1826,5 +2063,222 @@ fn render_sentence_mode(
                 state.selected_hl_color.label()
             )
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{FullTextSection, JournalSource};
+    use crate::ui::theme::apply_theme;
+    use std::time::Instant;
+
+    fn sample_unicode_ppc_article() -> JournalArticle {
+        JournalArticle {
+            id: "doi:10.1021/acsami.2c02181".to_string(),
+            title: "Biodegradable Films of PLA/PPC & Curcumin — Analisis Definisi PPC (ΔTFQI ≤ 0.05)"
+                .to_string(),
+            authors: vec![
+                "Caroline De Brún".to_string(),
+                "Éric Ravussin".to_string(),
+                "Hatice Bilge Çetinkaya".to_string(),
+            ],
+            journal_name: "ACS Applied Materials & Interfaces".to_string(),
+            publisher: Some("ACS".to_string()),
+            year: Some(2024),
+            published_date: None,
+            doi: Some("10.1021/acsami.2c02181".to_string()),
+            url: Some("https://doi.org/10.1021/acsami.2c02181".to_string()),
+            pdf_url: None,
+            oa_status: AccessStatus::OpenAccess,
+            oa_source_note: Some("Open Access via OpenAlex".to_string()),
+            abstract_text: "PPC (Production Planning and Control) — atau poly(propylene carbonate) dalam konteks polimer — didefinisikan sebagai sistem perencanaan dan pengendalian produksi. Pengukuran ΔTFQI ± 0.02 dan α/β menunjukkan efisiensi ≥ 95% pada suhu 25°C.".to_string(),
+            full_text_excerpt: None,
+            full_text_sections: Vec::new(),
+            full_text_source: None,
+            citation_count: 50,
+            is_peer_reviewed: true,
+            credibility_score: 88,
+            credibility_badges: vec!["DOI Verified".to_string(), "Peer-Reviewed".to_string()],
+            sources: vec![JournalSource::OpenAlex],
+            concepts: vec!["PPC".to_string(), "Production planning".to_string()],
+            auto_highlights: vec![
+                AutoHighlightSpan {
+                    sentence_index: 0,
+                    text: "PPC (Production Planning and Control) — atau poly(propylene carbonate) dalam konteks polimer — didefinisikan sebagai sistem perencanaan dan pengendalian produksi.".to_string(),
+                    score: 11.79,
+                    matched_terms: vec!["ppc".to_string()],
+                    reason: "Definition — matches ppc".to_string(),
+                },
+                AutoHighlightSpan {
+                    sentence_index: 1,
+                    text: "Pengukuran ΔTFQI ± 0.02 dan α/β menunjukkan efisiensi ≥ 95% pada suhu 25°C."
+                        .to_string(),
+                    score: 9.45,
+                    matched_terms: vec!["ppc".to_string()],
+                    reason: "Quantitative result — matches ppc".to_string(),
+                },
+            ],
+            relevance_score: 92,
+            matched_question: Some("Apa definisi dari ppc.".to_string()),
+            local_file_path: None,
+        }
+    }
+
+    #[test]
+    fn reader_pane_renders_without_deadlock_or_panic_on_unicode_and_ppc() {
+        let tmp_dir = std::env::temp_dir().join("citelens_test_reader_no_deadlock");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut store = WorkspaceStore::open(&tmp_dir);
+        let mut state = ReaderViewState::default();
+        assert_eq!(state.bookmark_category, "General");
+
+        let art = sample_unicode_ppc_article();
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1340.0, 840.0),
+        ));
+
+        let started = Instant::now();
+        // Frame 1 (light mode, no selection — previously deadlocked in ctx.data_mut -> has_focus!)
+        let _ = ctx.run(input.clone(), |ctx| {
+            let palette = apply_theme(ctx, false);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_reader_pane(
+                    ctx,
+                    ui,
+                    &mut store,
+                    &mut state,
+                    &art,
+                    false,
+                    true,
+                    None,
+                    "Apa definisi dari ppc.",
+                    palette,
+                );
+            });
+        });
+
+        let first_galley = state
+            .cached_galley
+            .as_ref()
+            .expect("galley cache should be populated after frame 1")
+            .galley
+            .clone();
+
+        // Frame 2 (same inputs — should hit Arc<Galley> cache cleanly!)
+        let _ = ctx.run(input.clone(), |ctx| {
+            let palette = apply_theme(ctx, false);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_reader_pane(
+                    ctx,
+                    ui,
+                    &mut store,
+                    &mut state,
+                    &art,
+                    false,
+                    true,
+                    None,
+                    "Apa definisi dari ppc.",
+                    palette,
+                );
+            });
+        });
+
+        let second_galley = state
+            .cached_galley
+            .as_ref()
+            .expect("galley cache should remain populated")
+            .galley
+            .clone();
+        assert!(
+            Arc::ptr_eq(&first_galley, &second_galley),
+            "Expected Galley cache hit on unchanged frame"
+        );
+
+        // Frame 3 (dark mode + sentence view)
+        state.active_tab = ReaderTab::SentenceView;
+        let _ = ctx.run(input, |ctx| {
+            let palette = apply_theme(ctx, true);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_reader_pane(
+                    ctx,
+                    ui,
+                    &mut store,
+                    &mut state,
+                    &art,
+                    false,
+                    false,
+                    None,
+                    "Apa definisi dari ppc.",
+                    palette,
+                );
+            });
+        });
+
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "Rendering 3 reader frames should complete quickly without hanging"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn build_reader_layout_job_handles_multibyte_utf8_huge_text_and_caps_spans() {
+        let mut art = sample_unicode_ppc_article();
+        // Construct a huge 55,000-char multi-byte UTF-8 document with repeated terms
+        let repeated_chunk =
+            "Definisi PPC — perencanaan & pengendalian produksi (Δαβ ≥ 95%, ±0.05, éüç). ";
+        let huge_body = repeated_chunk.repeat(800);
+        assert!(huge_body.chars().count() > 50_000);
+        art.full_text_sections = vec![
+            FullTextSection {
+                heading: "Introduction — Pendahuluan".to_string(),
+                body: huge_body,
+            },
+        ];
+
+        let display_text = build_full_paper_display_text(&art);
+        assert!(
+            display_text.chars().count() <= MAX_READER_DISPLAY_CHARS + 300,
+            "Huge text should be cleanly capped for smooth UI layout"
+        );
+        assert!(display_text.contains("truncated at 35000 characters"));
+
+        let user_hl = vec![UserHighlight {
+            id: "hl-1".to_string(),
+            journal_id: art.id.clone(),
+            text: "Δαβ ≥ 95%".to_string(),
+            color: HighlightColor::Finding,
+            note: String::new(),
+            category_id: None,
+            question_context: None,
+            created_at: "2026-12-25T00:00:00Z".to_string(),
+        }];
+        let auto_hl = vec![AutoHighlightSpan {
+            sentence_index: 0,
+            text: "Definisi PPC — perencanaan".to_string(),
+            score: 10.0,
+            matched_terms: vec!["ppc".to_string()],
+            reason: "Definition".to_string(),
+        }];
+
+        let started = Instant::now();
+        let job = build_reader_layout_job(
+            &display_text,
+            620.0,
+            13.5,
+            Palette::light(),
+            &user_hl,
+            &auto_hl,
+        );
+        assert!(!job.sections.is_empty());
+        assert_eq!(job.text, display_text);
+        assert!(
+            started.elapsed().as_millis() < 500,
+            "O(S log S) LayoutJob builder should finish rapidly even on 35k-char text"
+        );
     }
 }

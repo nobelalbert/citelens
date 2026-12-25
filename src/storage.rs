@@ -134,6 +134,33 @@ impl WorkspaceStore {
                 if parsed.bookmark_categories.is_empty() {
                     parsed.bookmark_categories = default_bookmark_categories();
                     migrated = true;
+                } else {
+                    // Clean up unused legacy preset categories that have 0 bookmarks
+                    const LEGACY_PRESETS: &[&str] = &[
+                        "Theoretical Background",
+                        "Methodology & Tools",
+                        "Supporting Evidence",
+                        "To Read Later",
+                    ];
+                    let before_len = parsed.bookmark_categories.len();
+                    parsed.bookmark_categories.retain(|cat| {
+                        let is_legacy = LEGACY_PRESETS
+                            .iter()
+                            .any(|p| p.eq_ignore_ascii_case(cat));
+                        if !is_legacy {
+                            return true;
+                        }
+                        parsed
+                            .bookmarks
+                            .iter()
+                            .any(|b| b.citation_category.eq_ignore_ascii_case(cat))
+                    });
+                    if parsed.bookmark_categories.is_empty() {
+                        parsed.bookmark_categories = default_bookmark_categories();
+                    }
+                    if parsed.bookmark_categories.len() != before_len {
+                        migrated = true;
+                    }
                 }
                 if parsed.highlight_categories.is_empty() {
                     parsed.highlight_categories = default_highlight_categories();
@@ -323,19 +350,53 @@ impl WorkspaceStore {
         }
     }
 
-    pub fn delete_bookmark_category(&mut self, name: &str) {
-        if self.state.bookmark_categories.len() <= 1 {
+    pub fn rename_bookmark_category(&mut self, old_name: &str, new_name: &str) {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() || old_name.eq_ignore_ascii_case(trimmed) {
             return;
         }
+        if let Some(cat) = self
+            .state
+            .bookmark_categories
+            .iter_mut()
+            .find(|c| c.eq_ignore_ascii_case(old_name))
+        {
+            *cat = trimmed.to_string();
+        } else if !self
+            .state
+            .bookmark_categories
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(trimmed))
+        {
+            self.state.bookmark_categories.push(trimmed.to_string());
+        }
+        // Deduplicate category names preserving order
+        let mut seen = HashSet::new();
+        self.state
+            .bookmark_categories
+            .retain(|c| seen.insert(c.to_lowercase()));
+
+        for bm in &mut self.state.bookmarks {
+            if bm.citation_category.eq_ignore_ascii_case(old_name) {
+                bm.citation_category = trimmed.to_string();
+            }
+        }
+        self.persist();
+    }
+
+    pub fn delete_bookmark_category(&mut self, name: &str) {
         self.state
             .bookmark_categories
             .retain(|c| !c.eq_ignore_ascii_case(name));
+        if self.state.bookmark_categories.is_empty() {
+            self.state.bookmark_categories.push("General".to_string());
+        }
         let fallback = self
             .state
             .bookmark_categories
             .first()
             .cloned()
-            .unwrap_or_else(|| "Primary Citations".to_string());
+            .unwrap_or_else(|| "General".to_string());
         for bm in &mut self.state.bookmarks {
             if bm.citation_category.eq_ignore_ascii_case(name) {
                 bm.citation_category = fallback.clone();

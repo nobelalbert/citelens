@@ -11,11 +11,13 @@ use regex::Regex;
 use reqwest::blocking::Client;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
 fn build_client() -> Result<Client, String> {
     Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .user_agent("CiteLensDesktop/1.0 (mailto:researcher@citelens.local)")
         .build()
@@ -88,7 +90,12 @@ fn reconstruct_openalex_abstract(inv: Option<&Value>) -> String {
         if let Some(arr) = positions.as_array() {
             for p in arr {
                 if let Some(idx) = p.as_u64() {
-                    let u = idx as usize;
+                    let Ok(u) = usize::try_from(idx) else {
+                        return String::new();
+                    };
+                    if u > 20_000 {
+                        return String::new();
+                    }
                     if u > max_pos {
                         max_pos = u;
                     }
@@ -97,7 +104,7 @@ fn reconstruct_openalex_abstract(inv: Option<&Value>) -> String {
             }
         }
     }
-    if !has_any || max_pos > 20_000 {
+    if !has_any {
         return String::new();
     }
     let mut words = vec![""; max_pos + 1];
@@ -105,9 +112,10 @@ fn reconstruct_openalex_abstract(inv: Option<&Value>) -> String {
         if let Some(arr) = positions.as_array() {
             for p in arr {
                 if let Some(idx) = p.as_u64() {
-                    let u = idx as usize;
-                    if u < words.len() {
-                        words[u] = word.as_str();
+                    if let Ok(u) = usize::try_from(idx) {
+                        if u < words.len() {
+                            words[u] = word.as_str();
+                        }
                     }
                 }
             }
@@ -254,7 +262,7 @@ fn search_openalex(
         let year = w
             .get("publication_year")
             .and_then(|v| v.as_i64())
-            .map(|y| y as i32);
+            .and_then(|y| i32::try_from(y).ok());
         let published_date = w
             .get("publication_date")
             .and_then(|v| v.as_str())
@@ -262,7 +270,8 @@ fn search_openalex(
         let citation_count = w
             .get("cited_by_count")
             .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32;
 
         let (cred_score, cred_badges) =
             compute_credibility(doi.as_deref(), is_peer_reviewed, citation_count, 1, oa_status);
@@ -373,7 +382,7 @@ fn search_crossref(
             .pointer("/published/date-parts/0/0")
             .or_else(|| item.pointer("/issued/date-parts/0/0"))
             .and_then(|v| v.as_i64())
-            .map(|y| y as i32);
+            .and_then(|y| i32::try_from(y).ok());
 
         let publisher = item
             .get("publisher")
@@ -416,7 +425,8 @@ fn search_crossref(
         let citation_count = item
             .get("is-referenced-by-count")
             .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32;
 
         let (cred_score, cred_badges) =
             compute_credibility(doi.as_deref(), true, citation_count, 1, oa_status);
@@ -546,7 +556,8 @@ fn search_europe_pmc(client: &Client, query: &str) -> Result<Vec<JournalArticle>
         let citation_count = item
             .get("citedByCount")
             .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32;
         let (cred_score, cred_badges) =
             compute_credibility(doi.as_deref(), true, citation_count, 1, oa_status);
 
@@ -633,6 +644,33 @@ fn build_arxiv_search_query(query: &str) -> String {
     }
 }
 
+struct ArxivRegexes {
+    entry: Regex,
+    title: Regex,
+    summary: Regex,
+    id: Regex,
+    published: Regex,
+    doi: Regex,
+    journal_ref: Regex,
+    author: Regex,
+    category: Regex,
+}
+
+fn arxiv_regexes() -> &'static ArxivRegexes {
+    static RE: OnceLock<ArxivRegexes> = OnceLock::new();
+    RE.get_or_init(|| ArxivRegexes {
+        entry: Regex::new(r"(?s)<entry(?:\s[^>]*)?>(.*?)</entry>").unwrap(),
+        title: Regex::new(r"(?s)<title[^>]*>(.*?)</title>").unwrap(),
+        summary: Regex::new(r"(?s)<summary[^>]*>(.*?)</summary>").unwrap(),
+        id: Regex::new(r"(?s)<id[^>]*>(.*?)</id>").unwrap(),
+        published: Regex::new(r"(?s)<published[^>]*>(.*?)</published>").unwrap(),
+        doi: Regex::new(r"(?s)<arxiv:doi[^>]*>(.*?)</arxiv:doi>").unwrap(),
+        journal_ref: Regex::new(r"(?s)<arxiv:journal_ref[^>]*>(.*?)</arxiv:journal_ref>").unwrap(),
+        author: Regex::new(r"(?s)<author>\s*<name>(.*?)</name>").unwrap(),
+        category: Regex::new(r#"<category[^>]+term="([^"]+)""#).unwrap(),
+    })
+}
+
 fn search_arxiv(client: &Client, query: &str) -> Result<Vec<JournalArticle>, String> {
     let arxiv_query = build_arxiv_search_query(query);
     let url = format!(
@@ -643,58 +681,67 @@ fn search_arxiv(client: &Client, query: &str) -> Result<Vec<JournalArticle>, Str
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
     let xml = resp.text().map_err(|e| e.to_string())?;
-
-    let entry_re = Regex::new(r"(?s)<entry>(.*?)</entry>").unwrap();
-    let title_re = Regex::new(r"(?s)<title[^>]*>(.*?)</title>").unwrap();
-    let summary_re = Regex::new(r"(?s)<summary[^>]*>(.*?)</summary>").unwrap();
-    let id_re = Regex::new(r"(?s)<id[^>]*>(.*?)</id>").unwrap();
-    let pub_re = Regex::new(r"(?s)<published[^>]*>(.*?)</published>").unwrap();
-    let doi_re = Regex::new(r"(?s)<arxiv:doi[^>]*>(.*?)</arxiv:doi>").unwrap();
-    let jref_re = Regex::new(r"(?s)<arxiv:journal_ref[^>]*>(.*?)</arxiv:journal_ref>").unwrap();
-    let author_re = Regex::new(r"(?s)<author>\s*<name>(.*?)</name>").unwrap();
-    let cat_re = Regex::new(r#"<category[^>]+term="([^"]+)""#).unwrap();
+    let re = arxiv_regexes();
 
     let mut out = Vec::new();
-    for cap in entry_re.captures_iter(&xml) {
-        let entry = &cap[1];
-        let title = title_re
+    for cap in re.entry.captures_iter(&xml) {
+        let Some(entry) = cap.get(1).map(|m| m.as_str()) else {
+            continue;
+        };
+        let title = re
+            .title
             .captures(entry)
-            .map(|c| strip_html_and_jats(&c[1]))
+            .and_then(|c| c.get(1))
+            .map(|m| strip_html_and_jats(m.as_str()))
             .unwrap_or_default();
         if title.is_empty() {
             continue;
         }
-        let abstract_text = summary_re
+        let abstract_text = re
+            .summary
             .captures(entry)
-            .map(|c| strip_html_and_jats(&c[1]))
+            .and_then(|c| c.get(1))
+            .map(|m| strip_html_and_jats(m.as_str()))
             .unwrap_or_default();
-        let id_url = id_re
+        let id_url = re
+            .id
             .captures(entry)
-            .map(|c| strip_html_and_jats(&c[1]))
+            .and_then(|c| c.get(1))
+            .map(|m| strip_html_and_jats(m.as_str()))
             .unwrap_or_default();
-        let published = pub_re
+        let published = re
+            .published
             .captures(entry)
-            .map(|c| strip_html_and_jats(&c[1]))
+            .and_then(|c| c.get(1))
+            .map(|m| strip_html_and_jats(m.as_str()))
             .unwrap_or_default();
         let year = published.get(0..4).and_then(|s| s.parse::<i32>().ok());
-        let doi = doi_re
+        let doi = re
+            .doi
             .captures(entry)
-            .map(|c| normalize_doi(&strip_html_and_jats(&c[1])))
+            .and_then(|c| c.get(1))
+            .map(|m| normalize_doi(&strip_html_and_jats(m.as_str())))
             .filter(|d| !d.is_empty());
-        let journal_ref = jref_re
+        let journal_ref = re
+            .journal_ref
             .captures(entry)
-            .map(|c| strip_html_and_jats(&c[1]))
+            .and_then(|c| c.get(1))
+            .map(|m| strip_html_and_jats(m.as_str()))
             .filter(|s| !s.is_empty());
 
-        let authors: Vec<String> = author_re
+        let authors: Vec<String> = re
+            .author
             .captures_iter(entry)
-            .map(|c| strip_html_and_jats(&c[1]))
+            .filter_map(|c| c.get(1))
+            .map(|m| strip_html_and_jats(m.as_str()))
             .filter(|a| !a.is_empty())
             .take(8)
             .collect();
-        let concepts: Vec<String> = cat_re
+        let concepts: Vec<String> = re
+            .category
             .captures_iter(entry)
-            .map(|c| c[1].to_string())
+            .filter_map(|c| c.get(1))
+            .map(|m| m.as_str().to_string())
             .take(5)
             .collect();
 
@@ -1620,5 +1667,67 @@ mod tests {
                 assert!(!hl.reason.contains(" nya"));
             }
         }
+    }
+
+    #[test]
+    fn ranks_ppc_production_planning_above_advertising_and_medical() {
+        let q = "Apa definisi dari ppc.";
+        let ctx = analyze_question_context(q);
+        let filters = SearchFilters::default();
+        let settings = AccessSettings::default();
+
+        let candidates = vec![
+            make_article(
+                "off-ads",
+                "Pay-Per-Click (PPC) Advertising Optimization in Digital Marketing",
+                "PPC campaigns are evaluated by click-through rates and cost per acquisition.",
+                &["Marketing", "Advertising"],
+            ),
+            make_article(
+                "off-med",
+                "Postoperative Pulmonary Complications (PPC) After Thoracic Surgery",
+                "The incidence of PPC was significantly reduced in patients receiving physiotherapy.",
+                &["Medicine", "Surgery"],
+            ),
+            make_article(
+                "good-ppc-en",
+                "Production Planning and Control (PPC) in Modern Manufacturing Systems",
+                "Production planning and control (PPC) is defined as the coordination of manufacturing processes, inventory control, and shop-floor scheduling.",
+                &["Manufacturing", "Production planning"],
+            ),
+            make_article(
+                "good-ppc-id",
+                "Analisis Sistem Perencanaan dan Pengendalian Produksi (PPC) di Industri Manufaktur",
+                "PPC merupakan perencanaan dan pengendalian produksi untuk menjaga efisiensi kapasitas pabrik dan persediaan.",
+                &["Teknik Industri", "Manufaktur"],
+            ),
+        ];
+
+        let ranked = score_and_filter_articles(candidates, q, &ctx, &filters, &settings);
+        assert!(ranked.len() >= 2);
+        let top_two: Vec<&str> = ranked.iter().take(2).map(|a| a.id.as_str()).collect();
+        assert!(top_two.contains(&"good-ppc-en"), "Expected good-ppc-en in top 2, got {:?}", top_two);
+        assert!(top_two.contains(&"good-ppc-id"), "Expected good-ppc-id in top 2, got {:?}", top_two);
+    }
+
+    #[test]
+    fn reconstruct_openalex_abstract_handles_utf8_and_huge_positions_safely() {
+        let valid = serde_json::json!({
+            "Production": [0],
+            "planning": [1],
+            "–": [2],
+            "PPC": [3],
+            "±0.5°C": [4]
+        });
+        assert_eq!(
+            reconstruct_openalex_abstract(Some(&valid)),
+            "Production planning – PPC ±0.5°C"
+        );
+
+        let huge = serde_json::json!({
+            "overflow": [u64::MAX]
+        });
+        assert_eq!(reconstruct_openalex_abstract(Some(&huge)), "");
+        assert_eq!(reconstruct_openalex_abstract(None), "");
     }
 }

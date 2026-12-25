@@ -23,6 +23,7 @@ use eframe::egui;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
 use std::collections::HashMap;
 use std::fs;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -212,8 +213,32 @@ impl CiteLensApp {
         let ctx_clone = ctx.clone();
 
         thread::spawn(move || {
-            let response =
-                run_federated_scholarly_search(&q, &filters, &settings, &local_articles);
+            let response = match catch_unwind(AssertUnwindSafe(|| {
+                run_federated_scholarly_search(&q, &filters, &settings, &local_articles)
+            })) {
+                Ok(resp) => resp,
+                Err(payload) => {
+                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                        (*s).to_string()
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "Unexpected error during scholarly search".to_string()
+                    };
+                    SearchResponse {
+                        question: q,
+                        extracted_keywords: Vec::new(),
+                        results: Vec::new(),
+                        source_stats: vec![crate::models::SourceFetchStat {
+                            source: JournalSource::OpenAlex,
+                            count: 0,
+                            ok: false,
+                            message: Some(format!("Search worker recovered from error: {msg}")),
+                        }],
+                        took_ms: 0,
+                    }
+                }
+            };
             let _ = tx.send(WorkerEvent::SearchComplete(response));
             ctx_clone.request_repaint();
         });
@@ -232,7 +257,23 @@ impl CiteLensApp {
         let ctx_clone = ctx.clone();
 
         thread::spawn(move || {
-            let resolution = resolve_legitimate_journal_access(&doi, &settings);
+            let resolution = match catch_unwind(AssertUnwindSafe(|| {
+                resolve_legitimate_journal_access(&doi, &settings)
+            })) {
+                Ok(res) => res,
+                Err(_) => UnpaywallResolution {
+                    doi,
+                    is_oa: false,
+                    oa_status_label: "Access resolution failed unexpectedly; try again or open DOI directly.".to_string(),
+                    best_pdf_url: None,
+                    best_landing_url: None,
+                    host_type: None,
+                    license: None,
+                    version: None,
+                    institutional_proxy_url: None,
+                    openurl_resolver_url: None,
+                },
+            };
             let _ = tx.send(WorkerEvent::AccessResolved {
                 journal_id,
                 resolution,
@@ -254,7 +295,21 @@ impl CiteLensApp {
         let ctx_clone = ctx.clone();
 
         thread::spawn(move || {
-            let result = fetch_article_full_text(&article_clone, &settings);
+            let fallback_id = article_clone.id.clone();
+            let result = match catch_unwind(AssertUnwindSafe(|| {
+                fetch_article_full_text(&article_clone, &settings)
+            })) {
+                Ok(res) => res,
+                Err(_) => FullTextFetchResult {
+                    journal_id: fallback_id,
+                    sections: Vec::new(),
+                    plain_text: String::new(),
+                    source_label: "Abstract Fallback".to_string(),
+                    success: false,
+                    note: "Full-text loader recovered from an unexpected error; showing abstract."
+                        .to_string(),
+                },
+            };
             let _ = tx.send(WorkerEvent::FullTextLoaded(result));
             ctx_clone.request_repaint();
         });
@@ -611,7 +666,7 @@ impl CiteLensApp {
                         } else {
                             for h in history.iter().take(12) {
                                 let short: String = h.question.chars().take(46).collect();
-                                let display = if h.question.len() > 46 {
+                                let display = if h.question.chars().count() > 46 {
                                     format!("{short}...")
                                 } else {
                                     short

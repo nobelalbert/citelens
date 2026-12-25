@@ -334,13 +334,7 @@ pub struct ImportResult {
 }
 
 pub fn default_bookmark_categories() -> Vec<String> {
-    vec![
-        "Primary Citations".to_string(),
-        "Theoretical Background".to_string(),
-        "Methodology & Tools".to_string(),
-        "Supporting Evidence".to_string(),
-        "To Read Later".to_string(),
-    ]
+    vec!["General".to_string()]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -216,8 +216,9 @@ const INDONESIAN_LANGUAGE_MARKERS: &[&str] = &[
     "dan", "nya", "yang", "dari", "untuk", "pada", "dengan", "adalah", "dalam", "definisi",
     "pengertian", "jenis", "jenis-jenis", "macam", "macam-macam", "bentuk", "bentuk-bentuk",
     "kerja", "bagaimana", "mengapa", "apa", "tentang", "mengenai", "merupakan", "terdiri",
-    "perakitan", "permesinan", "pemesinan", "pengelasan", "pembubutan", "pengecoran", "frais",
-    "manufaktur", "kelistrikan", "termodinamika", "puasa", "sensitivitas", "pembelajaran",
+    "perakitan", "permesinan", "pemesinan", "pengelasan", "pembubutan", "bubut", "pengecoran",
+    "frais", "pengeboran", "manufaktur", "produksi", "perencanaan", "pengendalian", "praktikum",
+    "alat", "kelistrikan", "termodinamika", "puasa", "sensitivitas", "pembelajaran",
     "kecerdasan", "energi", "limbah", "ergonomi", "otomasi", "robotika", "pengaruh", "dampak",
     "contoh", "fungsi", "tujuan", "manfaat", "perbedaan", "faktor", "analisis", "kajian",
 ];
@@ -307,15 +308,15 @@ fn normalize_token(raw: &str) -> String {
     // Handle hyphenated forms (e.g. "jenis-jenis", "jenis-jenisnya", "macam-macamnya")
     if let Some((left, right)) = trimmed.split_once('-') {
         if !left.is_empty() && !right.is_empty() && !right.contains('-') {
-            let right_no_nya = if right.len() >= 5 && right.ends_with("nya") {
-                &right[..right.len() - 3]
+            let right_no_nya = if right.len() >= 5 {
+                right.strip_suffix("nya").unwrap_or(right)
             } else {
                 right
             };
             if left == right_no_nya && left.len() >= 2 {
                 return left.to_string();
             }
-            if right.ends_with("nya") && right.len() >= 6 {
+            if right.len() >= 6 && right_no_nya.len() < right.len() {
                 return format!("{left}-{right_no_nya}");
             }
         }
@@ -328,10 +329,11 @@ fn normalize_token(raw: &str) -> String {
     }
 
     // Strip Indonesian possessive suffix "-nya" (e.g. "prosesnya" -> "proses", "jenisnya" -> "jenis")
-    if trimmed.len() >= 6 && trimmed.ends_with("nya") {
-        let base = &trimmed[..trimmed.len() - 3];
-        if base.len() >= 3 {
-            return base.to_string();
+    if trimmed.len() >= 6 {
+        if let Some(base) = trimmed.strip_suffix("nya") {
+            if base.len() >= 3 {
+                return base.to_string();
+            }
         }
     }
 
@@ -613,6 +615,85 @@ pub fn analyze_question_context(question: &str) -> QuestionContext {
         }
     }
 
+    // Context-aware disambiguation for "ppc" (Industrial Engineering: Production Planning and Control)
+    if norm_set.contains("ppc") {
+        let is_marketing_ppc = [
+            "advertising",
+            "ads",
+            "marketing",
+            "click",
+            "pay-per-click",
+            "seo",
+            "sem",
+            "campaign",
+            "iklan",
+            "pemasaran",
+        ]
+        .iter()
+        .any(|t| norm_set.contains(t));
+
+        let is_bio_med_ppc = [
+            "parietal",
+            "cortex",
+            "pulmonary",
+            "postoperative",
+            "pancreatic",
+            "clinical",
+            "patient",
+            "patients",
+            "surgery",
+            "brain",
+            "neuron",
+            "plant",
+            "physiological",
+        ]
+        .iter()
+        .any(|t| norm_set.contains(t));
+
+        let is_ie_ppc = [
+            "produksi",
+            "perencanaan",
+            "pengendalian",
+            "praktikum",
+            "manufaktur",
+            "industri",
+            "production",
+            "planning",
+            "inventory",
+            "scheduling",
+            "manufacturing",
+            "mrp",
+            "erp",
+            "pabrik",
+            "gudang",
+            "persediaan",
+            "penjadwalan",
+            "kapasitas",
+        ]
+        .iter()
+        .any(|t| norm_set.contains(t))
+            || (is_indonesian_context && !is_marketing_ppc && !is_bio_med_ppc);
+
+        if is_ie_ppc {
+            translated_id_terms.insert("produksi");
+            translated_id_terms.insert("perencanaan");
+            translated_id_terms.insert("pengendalian");
+            translated_id_terms.insert("praktikum");
+            translated_id_terms.insert("manufaktur");
+            translated_id_terms.insert("industri");
+            add_expansions(
+                &[
+                    "production planning and control",
+                    "production planning",
+                    "inventory control",
+                    "manufacturing",
+                    "perencanaan dan pengendalian produksi",
+                ],
+                &["production", "planning", "control", "manufacturing"],
+            );
+        }
+    }
+
     // Indonesian & bilingual scholarly domain expansions
     if norm_set.contains("perakitan") {
         translated_id_terms.insert("perakitan");
@@ -648,12 +729,34 @@ pub fn analyze_question_context(question: &str) -> QuestionContext {
             &["welding", "arc", "joining"],
         );
     }
-    if norm_set.contains("pembubutan") || norm_set.contains("bubut") {
+    if (norm_set.contains("turning") && !contains_phrase(&norm_padded, "turning point"))
+        || contains_phrase(&norm_padded, "kerja turning")
+        || norm_set.contains("pembubutan")
+        || norm_set.contains("bubut")
+    {
         translated_id_terms.insert("pembubutan");
         translated_id_terms.insert("bubut");
+        translated_id_terms.insert("kerja");
+        translated_id_terms.insert("alat");
+        let query_exp: &[&str] = if norm_set.contains("alat")
+            || norm_set.contains("tool")
+            || norm_set.contains("tools")
+            || norm_set.contains("pahat")
+        {
+            &["turning", "lathe", "cutting", "tools", "machining"]
+        } else {
+            &["turning", "lathe", "machining", "cutting", "tools"]
+        };
         add_expansions(
-            &["turning", "lathe", "machining", "metal cutting"],
-            &["turning", "lathe", "machining"],
+            &[
+                "turning",
+                "lathe",
+                "cutting tools",
+                "machining",
+                "metal cutting",
+                "pahat bubut",
+            ],
+            query_exp,
         );
     }
     if norm_set.contains("pengecoran") || contains_phrase(&norm_padded, "cor logam") {
@@ -664,12 +767,41 @@ pub fn analyze_question_context(question: &str) -> QuestionContext {
             &["casting", "metal", "foundry"],
         );
     }
-    if norm_set.contains("frais") || norm_set.contains("pengefrais") {
+    if norm_set.contains("milling")
+        || contains_phrase(&norm_padded, "kerja milling")
+        || norm_set.contains("frais")
+        || norm_set.contains("pengefrais")
+    {
         translated_id_terms.insert("frais");
         translated_id_terms.insert("pengefrais");
+        translated_id_terms.insert("kerja");
+        translated_id_terms.insert("alat");
+        let query_exp: &[&str] = if norm_set.contains("alat")
+            || norm_set.contains("tool")
+            || norm_set.contains("tools")
+            || norm_set.contains("pisau")
+        {
+            &["milling", "cutting", "tools", "machining", "cnc"]
+        } else {
+            &["milling", "machining", "cnc", "cutting", "tools"]
+        };
         add_expansions(
-            &["milling", "machining", "cnc milling"],
-            &["milling", "machining", "cnc"],
+            &["milling", "machining", "cutting tools", "cnc"],
+            query_exp,
+        );
+    }
+    if norm_set.contains("drilling")
+        || contains_phrase(&norm_padded, "kerja drilling")
+        || norm_set.contains("pengeboran")
+        || contains_phrase(&norm_padded, "kerja bor")
+    {
+        translated_id_terms.insert("pengeboran");
+        translated_id_terms.insert("bor");
+        translated_id_terms.insert("kerja");
+        translated_id_terms.insert("alat");
+        add_expansions(
+            &["drilling", "machining", "drill bit"],
+            &["drilling", "machining", "drill", "bit"],
         );
     }
     if contains_phrase(&norm_padded, "kerja bangku") {
@@ -898,6 +1030,19 @@ pub fn analyze_question_context(question: &str) -> QuestionContext {
         let mut native_terms: Vec<String> = core_terms.iter().take(4).cloned().collect();
         if expanded_domain_terms.iter().any(|t| t == "perakitan") {
             push_unique(&mut native_terms, "perakitan");
+        }
+        if expanded_domain_terms
+            .iter()
+            .any(|t| t == "perencanaan dan pengendalian produksi")
+        {
+            push_unique(&mut native_terms, "perencanaan");
+            push_unique(&mut native_terms, "pengendalian");
+            push_unique(&mut native_terms, "produksi");
+        }
+        if expanded_domain_terms.iter().any(|t| t == "pahat bubut")
+            && !native_terms.iter().any(|t| t == "bubut" || t == "pembubutan")
+        {
+            push_unique(&mut native_terms, "bubut");
         }
         let q = native_terms.join(" ");
         if q != search_query && !q.is_empty() {
@@ -1169,29 +1314,35 @@ pub fn split_into_sentences(text: &str) -> Vec<String> {
     while i < bytes.len() {
         let b = bytes[i];
         if (b == b'.' || b == b'!' || b == b'?') && i + 2 < bytes.len() && bytes[i + 1] == b' ' {
-            let next_char = protected[i + 2..].chars().next().unwrap_or(' ');
-            if next_char.is_uppercase()
-                || next_char.is_ascii_digit()
-                || next_char == '"'
-                || next_char == '\''
-                || next_char == '('
-            {
-                let segment = protected[start..=i]
-                    .replace("__DOT__", ".")
-                    .replace("__DEC__", ".")
-                    .trim()
-                    .to_string();
-                if !segment.is_empty() {
-                    sentences.push(segment);
+            if let Some(rest) = protected.get(i + 2..) {
+                let next_char = rest.chars().next().unwrap_or(' ');
+                if next_char.is_uppercase()
+                    || next_char.is_ascii_digit()
+                    || next_char == '"'
+                    || next_char == '\''
+                    || next_char == '('
+                    || next_char == '“'
+                    || next_char == '‘'
+                {
+                    if let Some(raw_seg) = protected.get(start..=i) {
+                        let segment = raw_seg
+                            .replace("__DOT__", ".")
+                            .replace("__DEC__", ".")
+                            .trim()
+                            .to_string();
+                        if !segment.is_empty() {
+                            sentences.push(segment);
+                        }
+                        start = i + 2;
+                    }
                 }
-                start = i + 2;
             }
         }
         i += 1;
     }
 
-    if start < protected.len() {
-        let tail = protected[start..]
+    if let Some(raw_tail) = protected.get(start..) {
+        let tail = raw_tail
             .replace("__DOT__", ".")
             .replace("__DEC__", ".")
             .trim()
@@ -1513,5 +1664,122 @@ mod tests {
         assert!(ctx.expanded_domain_terms.contains(&"genome assembly".to_string()));
         assert!(!ctx.expanded_domain_terms.contains(&"manufacturing".to_string()));
         assert!(!ctx.expanded_domain_terms.contains(&"machining".to_string()));
+    }
+
+    #[test]
+    fn analyzes_indonesian_ppc_definition_question() {
+        let ctx = analyze_question_context("Apa definisi dari ppc.");
+        assert_eq!(ctx.core_terms, vec!["ppc".to_string()]);
+        assert!(ctx.intent_terms.contains(&"definition".to_string()));
+        assert!(ctx
+            .expanded_domain_terms
+            .contains(&"production planning and control".to_string()));
+        assert!(ctx
+            .expanded_domain_terms
+            .contains(&"production planning".to_string()));
+        assert!(ctx
+            .expanded_domain_terms
+            .contains(&"inventory control".to_string()));
+        assert!(ctx
+            .expanded_domain_terms
+            .contains(&"manufacturing".to_string()));
+        assert!(ctx
+            .expanded_domain_terms
+            .contains(&"perencanaan dan pengendalian produksi".to_string()));
+
+        assert!(ctx.search_query.contains("production"));
+        assert!(ctx.search_query.contains("planning"));
+        assert!(ctx.search_query.contains("control"));
+        assert!(!ctx.search_query.contains("apa"));
+        assert!(!ctx.search_query.contains("definisi"));
+        assert!(!ctx.search_query.contains("dari"));
+
+        let native = ctx
+            .bilingual_native_query
+            .as_deref()
+            .expect("expected Indonesian native query for PPC");
+        assert!(native.contains("perencanaan"));
+        assert!(native.contains("pengendalian"));
+        assert!(native.contains("produksi"));
+
+        let ie_abs = "Production planning and control (PPC) is defined as the coordination of manufacturing activities, inventory control, and production scheduling. Effective PPC reduces lead times and improves factory throughput.";
+        let (hl, score) = compute_answer_highlights("Apa definisi dari ppc.", ie_abs, 2);
+        assert!(!hl.is_empty());
+        assert!(score >= 60, "Expected strong PPC highlight score, got {score}");
+        assert!(hl.iter().any(|h| h.text.contains("is defined as")));
+    }
+
+    #[test]
+    fn analyzes_indonesian_kerja_turning_tools_question() {
+        let ctx = analyze_question_context("Jenis jenis alat di kerja turning");
+        assert!(ctx.core_terms.contains(&"turning".to_string()));
+        assert!(ctx.core_terms.contains(&"kerja".to_string()));
+        assert!(ctx.core_terms.contains(&"alat".to_string()));
+        assert!(!ctx.core_terms.contains(&"jenis".to_string()));
+        assert!(!ctx.core_terms.contains(&"di".to_string()));
+
+        assert!(ctx.intent_terms.contains(&"types".to_string()));
+        assert!(ctx.subject_phrases.contains(&"kerja turning".to_string()));
+
+        for expected in [
+            "turning",
+            "lathe",
+            "cutting tools",
+            "machining",
+            "metal cutting",
+            "pahat bubut",
+        ] {
+            assert!(
+                ctx.expanded_domain_terms.contains(&expected.to_string()),
+                "Missing expected expansion '{expected}' in {:?}",
+                ctx.expanded_domain_terms
+            );
+        }
+
+        assert!(ctx.search_query.contains("turning"));
+        assert!(ctx.search_query.contains("lathe"));
+        assert!(ctx.search_query.contains("cutting"));
+        assert!(ctx.search_query.contains("tools"));
+        assert!(!ctx.search_query.contains("jenis"));
+        assert!(!ctx.search_query.contains("alat"));
+        assert!(!ctx.search_query.contains("kerja"));
+    }
+
+    #[test]
+    fn analyzes_milling_and_drilling_domain_expansions() {
+        let milling_ctx = analyze_question_context("Jenis jenis alat di kerja milling");
+        assert!(milling_ctx.core_terms.contains(&"milling".to_string()));
+        for expected in ["milling", "machining", "cutting tools", "cnc"] {
+            assert!(milling_ctx
+                .expanded_domain_terms
+                .contains(&expected.to_string()));
+        }
+
+        let drilling_ctx = analyze_question_context("Definisi kerja drilling dan pengeboran");
+        assert!(drilling_ctx.core_terms.contains(&"drilling".to_string()));
+        for expected in ["drilling", "machining", "drill bit"] {
+            assert!(drilling_ctx
+                .expanded_domain_terms
+                .contains(&expected.to_string()));
+        }
+    }
+
+    #[test]
+    fn handles_utf8_and_punctuation_heavy_text_without_panicking() {
+        let tricky_text = "Background: Temperature was 25.5°C ± 0.3°C (α = 0.05; p ≤ 0.01) — see Smith et al. (2024). “Production planning and control (PPC)” is defined as koordinasi manufaktur… Hasilnya 98.7% efektif! “Apakah bekerja?” Ya — pada kecepatan potong 120 m/min (β = 15°, Ra = 1.2 μm) dengan pahat bubut HSS–TiN. 中文测试。العربية.";
+        let sentences = split_into_sentences(tricky_text);
+        assert!(sentences.len() >= 3, "Expected multiple split sentences, got {:?}", sentences);
+
+        let (hl_ppc, _) = compute_answer_highlights("Apa definisi dari ppc.", tricky_text, 2);
+        assert!(!hl_ppc.is_empty());
+
+        let (hl_turn, _) = compute_answer_highlights("Jenis jenis alat di kerja turning", tricky_text, 2);
+        assert!(!hl_turn.is_empty());
+
+        // Edge cases: empty, punctuation only, multi-byte boundary stress
+        assert!(split_into_sentences("").is_empty());
+        assert!(!split_into_sentences("… – — ’ “ ” ° ± α β.").is_empty());
+        let _ = analyze_question_context("“Apa definisi dari ppc…?” — 100% ± α/β!");
+        let _ = strip_html_and_jats("<p>α–β &amp; <b>PPC</b> &nbsp; 25°C ± 1°C</p>");
     }
 }
