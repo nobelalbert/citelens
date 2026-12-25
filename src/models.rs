@@ -308,13 +308,16 @@ pub struct UnpaywallResolution {
     pub doi: String,
     pub is_oa: bool,
     pub oa_status_label: String,
+    pub resolved_via: Option<String>,
     pub best_pdf_url: Option<String>,
     pub best_landing_url: Option<String>,
+    pub pmcid: Option<String>,
     pub host_type: Option<String>,
     pub license: Option<String>,
     pub version: Option<String>,
     pub institutional_proxy_url: Option<String>,
     pub openurl_resolver_url: Option<String>,
+    pub alternative_links: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]

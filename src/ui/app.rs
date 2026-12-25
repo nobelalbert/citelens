@@ -13,7 +13,8 @@ use crate::search::run_federated_scholarly_search;
 use crate::storage::WorkspaceStore;
 use crate::ui::bookmarks_view::{render_bookmarks_view, BookmarkAction, BookmarksViewState};
 use crate::ui::highlights_view::{render_highlights_view, HighlightAction, HighlightsViewState};
-use crate::ui::reader_view::{render_reader_pane, ReaderAction, ReaderViewState};
+use crate::ui::reader_view::{render_reader_pane, ReaderAction, ReaderTab, ReaderViewState};
+use crate::ui::settings_view::{render_settings_view, SettingsAction};
 use crate::ui::sidebar_projects::{
     render_edit_project_modal, render_sidebar_projects, ProjectEditModalState,
     SidebarProjectAction,
@@ -155,7 +156,7 @@ impl CiteLensApp {
     }
 
     fn select_article_for_reading(&mut self, article: JournalArticle, ctx: &egui::Context) {
-        // Prefer stored copy if it already has cached full text
+        // Prefer stored copy if it already has cached full text or an attached local PDF
         let merged = if let Some(stored) = self.store.state.articles.get(&article.id) {
             let mut next = article;
             if next.full_text_sections.is_empty() && !stored.full_text_sections.is_empty() {
@@ -163,6 +164,16 @@ impl CiteLensApp {
                 next.full_text_source = stored.full_text_source.clone();
                 if next.full_text_excerpt.is_none() {
                     next.full_text_excerpt = stored.full_text_excerpt.clone();
+                }
+            }
+            if next.local_file_path.is_none() && stored.local_file_path.is_some() {
+                next.local_file_path = stored.local_file_path.clone();
+                next.oa_status = stored.oa_status;
+                if stored.pdf_url.is_some() {
+                    next.pdf_url = stored.pdf_url.clone();
+                }
+                if stored.oa_source_note.is_some() {
+                    next.oa_source_note = stored.oa_source_note.clone();
                 }
             }
             next
@@ -265,13 +276,16 @@ impl CiteLensApp {
                     doi,
                     is_oa: false,
                     oa_status_label: "Access resolution failed unexpectedly; try again or open DOI directly.".to_string(),
+                    resolved_via: None,
                     best_pdf_url: None,
                     best_landing_url: None,
+                    pmcid: None,
                     host_type: None,
                     license: None,
                     version: None,
                     institutional_proxy_url: None,
                     openurl_resolver_url: None,
+                    alternative_links: Vec::new(),
                 },
             };
             let _ = tx.send(WorkerEvent::AccessResolved {
@@ -338,6 +352,7 @@ impl CiteLensApp {
                     resolution,
                 } => {
                     self.resolving_access_id = None;
+                    let mut auto_fetch_target: Option<JournalArticle> = None;
                     if resolution.is_oa {
                         if let Some(sel) = &mut self.selected_article {
                             if sel.id == journal_id {
@@ -347,6 +362,9 @@ impl CiteLensApp {
                                 }
                                 sel.oa_source_note = Some(resolution.oa_status_label.clone());
                                 self.store.save_article(sel.clone());
+                                if sel.full_text_sections.is_empty() {
+                                    auto_fetch_target = Some(sel.clone());
+                                }
                             }
                         }
                         if let Some(sr) = &mut self.last_search {
@@ -357,12 +375,25 @@ impl CiteLensApp {
                                         art.pdf_url = resolution.best_pdf_url.clone();
                                     }
                                     art.oa_source_note = Some(resolution.oa_status_label.clone());
+                                    if auto_fetch_target.is_none()
+                                        && art.full_text_sections.is_empty()
+                                    {
+                                        auto_fetch_target = Some(art.clone());
+                                    }
                                 }
                             }
                         }
                     }
-                    self.toast_message = Some(resolution.oa_status_label.clone());
+                    let status_label = resolution.oa_status_label.clone();
                     self.access_resolutions.insert(journal_id, resolution);
+                    if let Some(updated_article) = auto_fetch_target {
+                        self.trigger_full_text_fetch(&updated_article, ctx);
+                        self.toast_message = Some(format!(
+                            "{status_label} — loading full paper in app..."
+                        ));
+                    } else {
+                        self.toast_message = Some(status_label);
+                    }
                 }
                 WorkerEvent::FullTextLoaded(ft) => {
                     if self.fetching_full_text_id.as_deref() == Some(ft.journal_id.as_str()) {
@@ -396,6 +427,91 @@ impl CiteLensApp {
                 }
             }
         }
+    }
+
+    fn attach_local_pdf_dialog(&mut self, article: &JournalArticle) {
+        let picked = rfd::FileDialog::new()
+            .set_title("Attach Downloaded PDF or Text Paper to This Journal")
+            .add_filter("PDF or Text Paper", &["pdf", "txt", "md"])
+            .pick_file();
+
+        let Some(path) = picked else { return };
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attached_paper")
+            .to_string();
+
+        let extracted_text = match ext.as_str() {
+            "pdf" => match fs::read(&path) {
+                Ok(bytes) => crate::importer::extract_readable_text_from_pdf(&bytes),
+                Err(e) => {
+                    self.toast_message = Some(format!("Failed to read PDF {filename}: {e}"));
+                    return;
+                }
+            },
+            "txt" | "md" => match fs::read_to_string(&path) {
+                Ok(content) => content.trim().chars().take(60_000).collect(),
+                Err(e) => {
+                    self.toast_message = Some(format!("Failed to read {filename}: {e}"));
+                    return;
+                }
+            },
+            _ => {
+                self.toast_message = Some(format!(
+                    "Unsupported file type for {filename}. Please select a .pdf, .txt, or .md file."
+                ));
+                return;
+            }
+        };
+
+        let sections = crate::importer::split_text_into_sections(&extracted_text);
+        let local_path_str = path.to_string_lossy().to_string();
+        let source_label = if ext == "pdf" {
+            format!("Attached Local PDF ({filename})")
+        } else {
+            format!("Attached Local Paper ({filename})")
+        };
+
+        let updated = self.store.attach_local_pdf_to_article(
+            article,
+            local_path_str,
+            sections,
+            extracted_text,
+            source_label,
+        );
+
+        if let Some(sel) = &mut self.selected_article {
+            if sel.id == updated.id {
+                *sel = updated.clone();
+            }
+        }
+        if let Some(sr) = &mut self.last_search {
+            for item in &mut sr.results {
+                if item.id == updated.id {
+                    item.local_file_path = updated.local_file_path.clone();
+                    item.pdf_url = updated.pdf_url.clone();
+                    item.oa_status = updated.oa_status;
+                    item.oa_source_note = updated.oa_source_note.clone();
+                    item.full_text_sections = updated.full_text_sections.clone();
+                    item.full_text_excerpt = updated.full_text_excerpt.clone();
+                    item.full_text_source = updated.full_text_source.clone();
+                }
+            }
+        }
+        self.access_resolutions.remove(&updated.id);
+        self.reader_state.active_tab = ReaderTab::FullPaper;
+        self.toast_message = Some(if updated.full_text_sections.is_empty() {
+            "Attached local PDF — no text layer found (click 'Open Legal PDF' to view externally)."
+                .to_string()
+        } else {
+            "Attached local PDF — full text loaded in reader!".to_string()
+        });
     }
 
     fn import_files_dialog(&mut self, target_project_id: Option<String>, ctx: &egui::Context) {
@@ -1053,6 +1169,10 @@ impl CiteLensApp {
             match act {
                 ReaderAction::ResolveAccess(art) => self.trigger_access_resolution(&art, ctx),
                 ReaderAction::FetchFullText(art) => self.trigger_full_text_fetch(&art, ctx),
+                ReaderAction::AttachLocalPdf(art) => self.attach_local_pdf_dialog(&art),
+                ReaderAction::OpenSettings => {
+                    self.active_view = ActiveView::Settings;
+                }
                 ReaderAction::OpenUrl(url) => self.open_url(&url),
                 ReaderAction::CopyText { text, label } => {
                     self.copy_to_clipboard(ctx, text, &label)
@@ -1484,232 +1604,6 @@ impl CiteLensApp {
         }
     }
 
-    fn render_settings_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, palette: Palette) {
-        egui::ScrollArea::vertical()
-            .id_salt("settings_scroll")
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new("Credible Sources & Legitimate Paid Journal Access")
-                        .size(19.0)
-                        .strong()
-                        .color(palette.text_primary),
-                );
-                ui.label(
-                    RichText::new("CiteLens indexes both Open Access and subscription/paid journals (Nature, Science, Elsevier, Springer, Wiley, IEEE, The Lancet) via authoritative APIs and provides 100% legal access paths — never bypassing paywalls.")
-                        .size(12.5)
-                        .color(palette.text_secondary),
-                );
-                ui.add_space(12.0);
-
-                // Card 1: Credible Web Sources
-                egui::Frame::NONE
-                    .fill(palette.bg_card)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("1. Active Scholarly Indexes")
-                                .size(14.5)
-                                .strong()
-                                .color(palette.text_primary),
-                        );
-                        ui.add_space(6.0);
-                        let sources = [
-                            (
-                                JournalSource::OpenAlex,
-                                "OpenAlex — 250M+ peer-reviewed works, abstracts, citation counts & OA links",
-                            ),
-                            (
-                                JournalSource::Crossref,
-                                "Crossref — Authoritative DOI registry covering paid & OA publishers globally",
-                            ),
-                            (
-                                JournalSource::EuropePmc,
-                                "Europe PMC / PubMed — Peer-reviewed biomedical & life sciences full abstracts & XML",
-                            ),
-                            (
-                                JournalSource::Arxiv,
-                                "arXiv (Cornell) — Open-access CS, physics, math & quantitative biology papers",
-                            ),
-                        ];
-
-                        let mut changed = false;
-                        for (src, desc) in sources {
-                            let mut enabled =
-                                self.store.state.settings.enabled_sources.contains(&src);
-                            if ui.checkbox(&mut enabled, desc).changed() {
-                                if enabled {
-                                    if !self.store.state.settings.enabled_sources.contains(&src) {
-                                        self.store.state.settings.enabled_sources.push(src);
-                                    }
-                                } else if self.store.state.settings.enabled_sources.len() > 1 {
-                                    self.store
-                                        .state
-                                        .settings
-                                        .enabled_sources
-                                        .retain(|s| *s != src);
-                                }
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            self.store.persist();
-                        }
-                    });
-
-                ui.add_space(10.0);
-
-                // Card 2: Paid / Subscription Journals via Legal OA + Institutional Proxy
-                egui::Frame::NONE
-                    .fill(palette.bg_card)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("2. Paid Journals — Unpaywall Legal OA & Institutional Library Proxy")
-                                .size(14.5)
-                                .strong()
-                                .color(palette.text_primary),
-                        );
-                        ui.label(
-                            RichText::new("When a journal is paywalled, CiteLens first checks Unpaywall for legal Green/Gold/Hybrid Open Access repository copies. You can also connect your university or organization's EZproxy / OpenURL resolver below.")
-                                .size(12.0)
-                                .color(palette.text_muted),
-                        );
-                        ui.add_space(8.0);
-
-                        egui::Grid::new("proxy_grid")
-                            .num_columns(2)
-                            .spacing([12.0, 8.0])
-                            .show(ui, |ui| {
-                                ui.label("Unpaywall Email (polite pool):");
-                                ui.add_sized(
-                                    [360.0, 26.0],
-                                    egui::TextEdit::singleline(
-                                        &mut self.store.state.settings.unpaywall_email,
-                                    )
-                                    .hint_text("you@university.edu"),
-                                );
-                                ui.end_row();
-
-                                ui.label("Institution / Library Name:");
-                                ui.add_sized(
-                                    [360.0, 26.0],
-                                    egui::TextEdit::singleline(
-                                        &mut self.store.state.settings.institution_name,
-                                    )
-                                    .hint_text("e.g., State University Library"),
-                                );
-                                ui.end_row();
-
-                                ui.label("EZproxy Prefix URL:");
-                                ui.add_sized(
-                                    [360.0, 26.0],
-                                    egui::TextEdit::singleline(
-                                        &mut self.store.state.settings.institutional_proxy_prefix,
-                                    )
-                                    .hint_text("https://ezproxy.youruniversity.edu/login?url="),
-                                );
-                                ui.end_row();
-
-                                ui.label("OpenURL Link Resolver Base:");
-                                ui.add_sized(
-                                    [360.0, 26.0],
-                                    egui::TextEdit::singleline(
-                                        &mut self.store.state.settings.openurl_resolver_base,
-                                    )
-                                    .hint_text("https://university.alma.exlibrisgroup.com/view/uresolver/..."),
-                                );
-                                ui.end_row();
-                            });
-                    });
-
-                ui.add_space(10.0);
-
-                // Card 3: Official Publisher API Keys
-                egui::Frame::NONE
-                    .fill(palette.bg_card)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("3. Official Publisher API Keys (Optional)")
-                                .size(14.5)
-                                .strong()
-                                .color(palette.text_primary),
-                        );
-                        ui.label(
-                            RichText::new("Supply your own authorized API keys from dev.elsevier.com or dev.springernature.com to query paid publisher metadata directly.")
-                                .size(12.0)
-                                .color(palette.text_muted),
-                        );
-                        ui.add_space(8.0);
-
-                        egui::Grid::new("apikey_grid")
-                            .num_columns(2)
-                            .spacing([12.0, 8.0])
-                            .show(ui, |ui| {
-                                ui.label("Elsevier ScienceDirect API Key:");
-                                ui.add_sized(
-                                    [360.0, 26.0],
-                                    egui::TextEdit::singleline(
-                                        &mut self.store.state.settings.elsevier_api_key,
-                                    )
-                                    .password(true)
-                                    .hint_text("Optional X-ELS-APIKey"),
-                                );
-                                ui.end_row();
-
-                                ui.label("Springer Nature Meta API Key:");
-                                ui.add_sized(
-                                    [360.0, 26.0],
-                                    egui::TextEdit::singleline(
-                                        &mut self.store.state.settings.springer_api_key,
-                                    )
-                                    .password(true)
-                                    .hint_text("Optional Springer Nature API key"),
-                                );
-                                ui.end_row();
-                            });
-
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Save Access Settings")
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(palette.accent),
-                                )
-                                .clicked()
-                            {
-                                self.store.persist();
-                                self.toast_message =
-                                    Some("Saved Paid & Institutional Access settings.".to_string());
-                            }
-                            if ui.button("Import Subscribed Local PDF / BibTeX / RIS").clicked() {
-                                self.import_files_dialog(None, ctx);
-                            }
-                        });
-                    });
-
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Workspace stored locally at: {}",
-                        self.store.storage_path().display()
-                    ))
-                    .size(11.0)
-                    .color(palette.text_muted),
-                );
-            });
-    }
-
     fn render_new_project_modal(&mut self, ctx: &egui::Context, palette: Palette) {
         if !self.show_new_project_modal {
             return;
@@ -1886,7 +1780,22 @@ impl eframe::App for CiteLensApp {
                     }
                 }
                 ActiveView::Project(pid) => self.render_project_view(ctx, ui, palette, &pid),
-                ActiveView::Settings => self.render_settings_view(ctx, ui, palette),
+                ActiveView::Settings => {
+                    let actions = render_settings_view(ui, &mut self.store, palette);
+                    for act in actions {
+                        match act {
+                            SettingsAction::ImportLocalFiles => {
+                                self.import_files_dialog(None, ctx);
+                            }
+                            SettingsAction::OpenUrl(url) => {
+                                self.open_url(&url);
+                            }
+                            SettingsAction::Toast(msg) => {
+                                self.toast_message = Some(msg);
+                            }
+                        }
+                    }
+                }
             });
 
         self.render_new_project_modal(ctx, palette);

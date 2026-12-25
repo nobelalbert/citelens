@@ -244,6 +244,34 @@ impl WorkspaceStore {
         }
     }
 
+    pub fn attach_local_pdf_to_article(
+        &mut self,
+        article: &JournalArticle,
+        local_path: String,
+        sections: Vec<FullTextSection>,
+        plain_text: String,
+        source_label: String,
+    ) -> JournalArticle {
+        self.save_article(article.clone());
+        let file_url = format!("file:///{}", local_path.replace('\\', "/"));
+        if let Some(art) = self.state.articles.get_mut(&article.id) {
+            art.local_file_path = Some(local_path);
+            art.pdf_url = Some(file_url);
+            art.oa_status = crate::models::AccessStatus::LocalFile;
+            art.oa_source_note = Some(source_label.clone());
+            art.full_text_sections = sections;
+            if !plain_text.is_empty() {
+                art.full_text_excerpt = Some(plain_text);
+            }
+            art.full_text_source = Some(source_label);
+            let updated = art.clone();
+            self.persist();
+            updated
+        } else {
+            article.clone()
+        }
+    }
+
     pub fn record_search_history(&mut self, question: &str, result_count: usize) {
         let trimmed = question.trim();
         if trimmed.is_empty() {

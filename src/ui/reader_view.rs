@@ -96,6 +96,8 @@ impl Default for ReaderViewState {
 pub enum ReaderAction {
     ResolveAccess(JournalArticle),
     FetchFullText(JournalArticle),
+    AttachLocalPdf(JournalArticle),
+    OpenSettings,
     OpenUrl(String),
     CopyText { text: String, label: String },
     Toast(String),
@@ -634,18 +636,26 @@ pub fn render_reader_pane(
                                 );
                             }
                             if let Some(res) = resolution {
+                                let check_label = match res
+                                    .resolved_via
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    Some(via) => {
+                                        format!("Legal Access Check ({via}): {}", res.oa_status_label)
+                                    }
+                                    None => format!("Legal Access Check: {}", res.oa_status_label),
+                                };
                                 ui.label(
-                                    RichText::new(format!(
-                                        "Unpaywall Check: {}",
-                                        res.oa_status_label
-                                    ))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(if res.is_oa {
-                                        palette.success
-                                    } else {
-                                        palette.warning
-                                    }),
+                                    RichText::new(check_label)
+                                        .size(11.5)
+                                        .strong()
+                                        .color(if res.is_oa {
+                                            palette.success
+                                        } else {
+                                            palette.warning
+                                        }),
                                 );
                             }
 
@@ -709,15 +719,28 @@ pub fn render_reader_pane(
                                         .add_enabled(
                                             !resolving_access,
                                             egui::Button::new(if resolving_access {
-                                                "Checking Unpaywall..."
+                                                "Checking 4 OA Repositories..."
                                             } else {
-                                                "Find Legal OA (Unpaywall)"
+                                                "Find Free Legal Copy (4 Sources)"
                                             }),
+                                        )
+                                        .on_hover_text(
+                                            "Check Unpaywall, Europe PMC, Semantic Scholar & OpenAlex for legal Open Access copies",
                                         )
                                         .clicked()
                                     {
                                         actions.push(ReaderAction::ResolveAccess(article.clone()));
                                     }
+                                }
+
+                                if ui
+                                    .button("Attach PDF")
+                                    .on_hover_text(
+                                        "Attach a PDF you downloaded from your university library or Perpusnas to read & highlight it inside CiteLens",
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(ReaderAction::AttachLocalPdf(article.clone()));
                                 }
 
                                 if let Some(proxy_url) = build_institutional_proxy_url(
@@ -754,6 +777,117 @@ pub fn render_reader_pane(
                                     }
                                 }
                             });
+
+                            // Paywalled / Subscription Legal Access Alternatives
+                            if let Some(res) = resolution.filter(|r| !r.is_oa) {
+                                ui.add_space(6.0);
+                                let has_proxy = !store
+                                    .state
+                                    .settings
+                                    .institutional_proxy_prefix
+                                    .trim()
+                                    .is_empty();
+                                egui::Frame::NONE
+                                    .fill(palette.bg_card)
+                                    .stroke(Stroke::new(1.0_f32, palette.border))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("Legal Access Alternatives")
+                                                .size(11.5)
+                                                .strong()
+                                                .color(palette.text_primary),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("Attach Downloaded PDF")
+                                                            .strong()
+                                                            .color(palette.accent),
+                                                    )
+                                                    .fill(palette.accent_soft)
+                                                    .stroke(Stroke::new(1.0_f32, palette.accent)),
+                                                )
+                                                .on_hover_text(
+                                                    "Attach a PDF you downloaded from your university library or Perpusnas to read & highlight it inside CiteLens",
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(ReaderAction::AttachLocalPdf(
+                                                    article.clone(),
+                                                ));
+                                            }
+
+                                            if !has_proxy {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(
+                                                                "Set Up Library / Perpusnas Access",
+                                                            )
+                                                            .strong()
+                                                            .color(palette.text_primary),
+                                                        )
+                                                        .fill(palette.bg_subtle)
+                                                        .stroke(Stroke::new(
+                                                            1.0_f32,
+                                                            palette.border,
+                                                        )),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Configure Institutional EZproxy, Perpusnas RI, OpenURL, or Publisher API keys in Paid & Sources settings",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    actions.push(ReaderAction::OpenSettings);
+                                                }
+                                            }
+                                        });
+
+                                        if !res.alternative_links.is_empty() {
+                                            ui.add_space(4.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    RichText::new("Legal Repositories:")
+                                                        .size(11.0)
+                                                        .color(palette.text_muted),
+                                                );
+                                                for (label, url) in &res.alternative_links {
+                                                    let trimmed_label = label.trim();
+                                                    let trimmed_url = url.trim();
+                                                    if trimmed_label.is_empty()
+                                                        || trimmed_url.is_empty()
+                                                    {
+                                                        continue;
+                                                    }
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new(trimmed_label)
+                                                                    .size(11.5)
+                                                                    .color(palette.accent),
+                                                            )
+                                                            .fill(palette.bg_subtle)
+                                                            .stroke(Stroke::new(
+                                                                1.0_f32,
+                                                                palette.border,
+                                                            )),
+                                                        )
+                                                        .on_hover_text(trimmed_url)
+                                                        .clicked()
+                                                    {
+                                                        actions.push(ReaderAction::OpenUrl(
+                                                            trimmed_url.to_string(),
+                                                        ));
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    });
+                            }
 
                             ui.add_space(6.0);
                             // Row 2: Bookmark with Citation Category + Copy Citations
@@ -2280,5 +2414,106 @@ mod tests {
             started.elapsed().as_millis() < 500,
             "O(S log S) LayoutJob builder should finish rapidly even on 35k-char text"
         );
+    }
+
+    #[test]
+    fn reader_pane_renders_paywalled_alternatives_and_resolved_oa_cleanly() {
+        let tmp_dir = std::env::temp_dir().join("citelens_test_reader_access_bar");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut store = WorkspaceStore::open(&tmp_dir);
+        let mut state = ReaderViewState::default();
+        let art = sample_unicode_ppc_article();
+
+        let paywalled_res = UnpaywallResolution {
+            doi: "10.1021/acsami.2c02181".to_string(),
+            is_oa: false,
+            oa_status_label:
+                "Paid / Subscription Journal (Use Institutional Proxy or Library Access)"
+                    .to_string(),
+            resolved_via: Some("Unpaywall + Semantic Scholar + Europe PMC + OpenAlex".to_string()),
+            best_pdf_url: None,
+            best_landing_url: Some("https://doi.org/10.1021/acsami.2c02181".to_string()),
+            pmcid: None,
+            host_type: None,
+            license: None,
+            version: None,
+            institutional_proxy_url: None,
+            openurl_resolver_url: None,
+            alternative_links: vec![
+                (
+                    "Google Scholar (All Legal Versions)".to_string(),
+                    "https://scholar.google.com/scholar?q=10.1021/acsami.2c02181".to_string(),
+                ),
+                (
+                    "CORE Open Repository Search".to_string(),
+                    "https://core.ac.uk/search?q=10.1021/acsami.2c02181".to_string(),
+                ),
+                (
+                    "Perpusnas RI e-Resources".to_string(),
+                    "https://e-resources.perpusnas.go.id/".to_string(),
+                ),
+            ],
+        };
+
+        let oa_res = UnpaywallResolution {
+            doi: "10.1021/acsami.2c02181".to_string(),
+            is_oa: true,
+            oa_status_label: "Green Open Access PDF found".to_string(),
+            resolved_via: Some("Semantic Scholar".to_string()),
+            best_pdf_url: Some("https://example.org/paper.pdf".to_string()),
+            best_landing_url: Some("https://example.org/paper".to_string()),
+            pmcid: Some("PMC1234567".to_string()),
+            host_type: Some("repository".to_string()),
+            license: Some("cc-by".to_string()),
+            version: Some("acceptedVersion".to_string()),
+            institutional_proxy_url: None,
+            openurl_resolver_url: None,
+            alternative_links: Vec::new(),
+        };
+
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1340.0, 840.0),
+        ));
+
+        let _ = ctx.run(input.clone(), |ctx| {
+            let palette = apply_theme(ctx, false);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_reader_pane(
+                    ctx,
+                    ui,
+                    &mut store,
+                    &mut state,
+                    &art,
+                    false,
+                    false,
+                    Some(&paywalled_res),
+                    "Apa definisi dari ppc.",
+                    palette,
+                );
+            });
+        });
+
+        let _ = ctx.run(input, |ctx| {
+            let palette = apply_theme(ctx, true);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_reader_pane(
+                    ctx,
+                    ui,
+                    &mut store,
+                    &mut state,
+                    &art,
+                    false,
+                    false,
+                    Some(&oa_res),
+                    "Apa definisi dari ppc.",
+                    palette,
+                );
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

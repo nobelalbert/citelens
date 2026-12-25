@@ -83,19 +83,23 @@ fn extract_pmcid(article: &JournalArticle) -> Option<String> {
     None
 }
 
-fn extract_arxiv_id(article: &JournalArticle) -> Option<String> {
+fn extract_arxiv_id_from_str(candidate: &str) -> Option<String> {
     static ARXIV_RE: OnceLock<Regex> = OnceLock::new();
     let re = ARXIV_RE.get_or_init(|| {
         Regex::new(r"(?i)arxiv\.org/(?:abs|pdf|html)/([0-9]{4}\.[0-9]{4,5}(?:v\d+)?|[a-z-]+/[0-9]{7}(?:v\d+)?)")
             .unwrap()
     });
+    re.captures(candidate)
+        .map(|cap| cap[1].trim_end_matches(".pdf").to_string())
+}
 
+fn extract_arxiv_id(article: &JournalArticle) -> Option<String> {
     for candidate in [article.url.as_deref(), article.pdf_url.as_deref()]
         .into_iter()
         .flatten()
     {
-        if let Some(cap) = re.captures(candidate) {
-            return Some(cap[1].trim_end_matches(".pdf").to_string());
+        if let Some(id) = extract_arxiv_id_from_str(candidate) {
+            return Some(id);
         }
     }
     None
@@ -317,11 +321,11 @@ fn parse_jats_xml_to_sections(xml: &str) -> Vec<FullTextSection> {
     sections
 }
 
-fn fetch_europe_pmc_full_text(
+fn fetch_europe_pmc_full_text_by_pmcid(
     article: &JournalArticle,
     client: &Client,
+    pmcid: &str,
 ) -> Option<FullTextFetchResult> {
-    let pmcid = extract_pmcid(article)?;
     let url = format!("https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML");
     let resp = client.get(&url).send().ok()?;
     if !resp.status().is_success() {
@@ -348,6 +352,14 @@ fn fetch_europe_pmc_full_text(
         success: true,
         note: format!("Loaded legal Open Access full text via Europe PMC ({pmcid})."),
     })
+}
+
+fn fetch_europe_pmc_full_text(
+    article: &JournalArticle,
+    client: &Client,
+) -> Option<FullTextFetchResult> {
+    let pmcid = extract_pmcid(article)?;
+    fetch_europe_pmc_full_text_by_pmcid(article, client, &pmcid)
 }
 
 fn bytes_have_pdf_signature(bytes: &[u8]) -> bool {
@@ -754,13 +766,22 @@ fn ensure_unpaywall<'a>(
     cache.as_ref()
 }
 
+fn is_discovery_portal_url(url: &str) -> bool {
+    let lower = url.to_lowercase();
+    lower.contains("scholar.google.com/")
+        || lower.contains("core.ac.uk/search")
+        || lower.contains("semanticscholar.org/search")
+        || lower.contains("semanticscholar.org/paper/")
+        || lower.contains("e-resources.perpusnas.go.id")
+}
+
 /// Fetches readable full text for a journal article using strictly legal,
 /// sanctioned Open Access and local file paths in priority order:
 /// 1. Local file (`article.local_file_path`)
-/// 2. Europe PMC Full-Text JATS XML
-/// 3. Legal Open Access PDF (article `pdf_url` or Unpaywall OA PDF)
-/// 4. Legal Open Access HTML article (arXiv HTML, Unpaywall OA landing page, or OA `article.url`)
-/// 5. Fallback to abstract with guidance for Institutional Proxy / local PDF import.
+/// 2. Europe PMC Full-Text JATS XML (using article's PMCID or PMCID discovered via multi-repository lookup)
+/// 3. Legal Open Access PDF (article `pdf_url`, arXiv PDF, and all multi-repository OA PDFs)
+/// 4. Legal Open Access HTML article (arXiv HTML, multi-repository OA landing pages, or OA `article.url`)
+/// 5. Fallback to abstract with honest guidance for Institutional Proxy / Perpusnas RI / local PDF attachment.
 pub fn fetch_article_full_text(
     article: &JournalArticle,
     settings: &AccessSettings,
@@ -773,54 +794,79 @@ pub fn fetch_article_full_text(
     let client = match build_http_client() {
         Ok(c) => c,
         Err(err) => {
-            return build_fallback_result(
-                article,
-                Some(&format!("Unable to initialize network client ({err}).")),
+            let mut fallback = build_fallback_result(article, false, None);
+            fallback.note = format!(
+                "Unable to initialize network client ({err}). {}",
+                fallback.note
             );
+            return fallback;
         }
     };
 
-    // 2. Europe PMC Full-Text XML
-    if let Some(res) = fetch_europe_pmc_full_text(article, &client) {
-        return res;
-    }
-
-    // Lazily resolved Unpaywall status (shared between steps 3 and 4)
-    let mut unpaywall_cache: Option<UnpaywallResolution> = None;
-
-    // 3. Open Access PDF URL
-    let mut tried_pdf_urls: Vec<String> = Vec::new();
-    if let Some(pdf_url) = article.pdf_url.as_deref().filter(|u| !u.trim().is_empty()) {
-        tried_pdf_urls.push(pdf_url.to_string());
-        if let Some(res) = try_fetch_oa_pdf(article, &client, pdf_url, "Open Access PDF") {
+    // 2. Europe PMC Full-Text JATS XML (direct PMCID first, then multi-repository discovered PMCID)
+    let direct_pmcid = extract_pmcid(article);
+    if direct_pmcid.is_some() {
+        if let Some(res) = fetch_europe_pmc_full_text(article, &client) {
             return res;
         }
     }
 
-    if let Some(arxiv_id) = extract_arxiv_id(article) {
-        let arxiv_pdf = format!("https://arxiv.org/pdf/{arxiv_id}.pdf");
-        if !tried_pdf_urls.iter().any(|u| u == &arxiv_pdf) {
-            tried_pdf_urls.push(arxiv_pdf.clone());
-            if let Some(res) = try_fetch_oa_pdf(article, &client, &arxiv_pdf, "arXiv Open Access PDF") {
-                return res;
+    // Lazily resolved multi-repository legal OA lookup (shared across steps 2, 3, and 4)
+    let mut resolution_cache: Option<UnpaywallResolution> = None;
+
+    if let Some(res_info) = ensure_unpaywall(&mut resolution_cache, article, settings) {
+        if let Some(discovered_pmcid) = res_info.pmcid.as_deref() {
+            if direct_pmcid.as_deref() != Some(discovered_pmcid) {
+                if let Some(res) =
+                    fetch_europe_pmc_full_text_by_pmcid(article, &client, discovered_pmcid)
+                {
+                    return res;
+                }
             }
         }
     }
 
-    if let Some(unpaywall) = ensure_unpaywall(&mut unpaywall_cache, article, settings) {
-        if unpaywall.is_oa {
-            if let Some(oa_pdf) = unpaywall.best_pdf_url.as_deref() {
-                if !tried_pdf_urls.iter().any(|u| u == oa_pdf) {
-                    if let Some(res) = try_fetch_oa_pdf(
-                        article,
-                        &client,
-                        oa_pdf,
-                        "Unpaywall Open Access PDF",
-                    ) {
-                        return res;
-                    }
+    // 3. All legal Open Access PDF URLs (article pdf_url, arXiv PDF, and multi-repository OA PDFs)
+    let mut pdf_candidates: Vec<(String, String)> = Vec::new();
+    let push_pdf = |candidates: &mut Vec<(String, String)>, url: String, label: String| {
+        let trimmed = url.trim().to_string();
+        if !trimmed.is_empty() && !candidates.iter().any(|(u, _)| u == &trimmed) {
+            candidates.push((trimmed, label));
+        }
+    };
+
+    if let Some(pdf_url) = article.pdf_url.as_deref().filter(|u| !u.trim().is_empty()) {
+        push_pdf(&mut pdf_candidates, pdf_url.to_string(), "Open Access PDF".to_string());
+    }
+
+    if let Some(arxiv_id) = extract_arxiv_id(article) {
+        push_pdf(
+            &mut pdf_candidates,
+            format!("https://arxiv.org/pdf/{arxiv_id}.pdf"),
+            "arXiv Open Access PDF".to_string(),
+        );
+    }
+
+    if let Some(resolution) = ensure_unpaywall(&mut resolution_cache, article, settings) {
+        if resolution.is_oa {
+            if let Some(oa_pdf) = resolution.best_pdf_url.as_deref() {
+                let label = match resolution.resolved_via.as_deref() {
+                    Some(via) => format!("Legal OA PDF ({via})"),
+                    None => "Open Access PDF".to_string(),
+                };
+                push_pdf(&mut pdf_candidates, oa_pdf.to_string(), label);
+            }
+            for (alt_label, alt_url) in &resolution.alternative_links {
+                if alt_label.to_lowercase().contains("pdf") && !is_discovery_portal_url(alt_url) {
+                    push_pdf(&mut pdf_candidates, alt_url.clone(), alt_label.clone());
                 }
             }
+        }
+    }
+
+    for (pdf_url, label) in pdf_candidates {
+        if let Some(res) = try_fetch_oa_pdf(article, &client, &pdf_url, &label) {
+            return res;
         }
     }
 
@@ -830,57 +876,78 @@ pub fn fetch_article_full_text(
         AccessStatus::OpenAccess | AccessStatus::GreenOaFound
     );
 
-    if !is_legal_oa && unpaywall_cache.is_none() {
-        let _ = ensure_unpaywall(&mut unpaywall_cache, article, settings);
+    if !is_legal_oa && resolution_cache.is_none() {
+        let _ = ensure_unpaywall(&mut resolution_cache, article, settings);
     }
-    if let Some(unpaywall) = unpaywall_cache.as_ref() {
-        if unpaywall.is_oa {
+    if let Some(resolution) = resolution_cache.as_ref() {
+        if resolution.is_oa {
             is_legal_oa = true;
         }
     }
 
     if is_legal_oa {
-        let mut html_candidates: Vec<(String, &'static str)> = Vec::new();
+        let mut html_candidates: Vec<(String, String)> = Vec::new();
+        let push_html = |candidates: &mut Vec<(String, String)>, url: String, label: String| {
+            let trimmed = url.trim().to_string();
+            if !trimmed.is_empty() && !candidates.iter().any(|(u, _)| u == &trimmed) {
+                candidates.push((trimmed, label));
+            }
+        };
 
-        if let Some(arxiv_id) = extract_arxiv_id(article) {
-            html_candidates.push((
+        if let Some(arxiv_id) = extract_arxiv_id(article).or_else(|| {
+            resolution_cache
+                .as_ref()
+                .and_then(|r| r.best_pdf_url.as_deref())
+                .and_then(extract_arxiv_id_from_str)
+        }) {
+            push_html(
+                &mut html_candidates,
                 format!("https://arxiv.org/html/{arxiv_id}"),
-                "arXiv Open Access HTML",
-            ));
+                "arXiv Open Access HTML".to_string(),
+            );
         }
 
-        if let Some(unpaywall) = unpaywall_cache.as_ref().filter(|u| u.is_oa) {
-            if let Some(landing) = unpaywall.best_landing_url.as_deref() {
-                html_candidates.push((landing.to_string(), "Unpaywall Open Access HTML"));
+        if let Some(resolution) = resolution_cache.as_ref().filter(|u| u.is_oa) {
+            if let Some(landing) = resolution.best_landing_url.as_deref() {
+                let label = match resolution.resolved_via.as_deref() {
+                    Some(via) => format!("Open Access HTML ({via})"),
+                    None => "Open Access HTML".to_string(),
+                };
+                push_html(&mut html_candidates, landing.to_string(), label);
+            }
+            for (alt_label, alt_url) in &resolution.alternative_links {
+                if !alt_label.to_lowercase().contains("pdf") && !is_discovery_portal_url(alt_url) {
+                    push_html(&mut html_candidates, alt_url.clone(), alt_label.clone());
+                }
             }
         }
 
         if let Some(url) = article.url.as_deref().filter(|u| !u.trim().is_empty()) {
-            html_candidates.push((url.to_string(), "Open Access HTML Article"));
+            push_html(
+                &mut html_candidates,
+                url.to_string(),
+                "Open Access HTML Article".to_string(),
+            );
         }
 
-        let mut tried_html: Vec<String> = Vec::new();
         for (url, label) in html_candidates {
-            if tried_html.iter().any(|u| u == &url) {
-                continue;
-            }
-            tried_html.push(url.clone());
-            if let Some(res) = try_fetch_oa_html(article, &client, &url, label) {
+            if let Some(res) = try_fetch_oa_html(article, &client, &url, &label) {
                 return res;
             }
         }
     }
 
-    // 5. Fallback (paywalled / no extractable OA full text)
-    let extra_status = unpaywall_cache
+    // 5. Fallback (paywalled or OA copy not directly extractable in-app)
+    let resolved_via = resolution_cache
         .as_ref()
-        .map(|u| u.oa_status_label.as_str());
-    build_fallback_result(article, extra_status)
+        .and_then(|u| u.resolved_via.as_deref());
+    build_fallback_result(article, is_legal_oa, resolved_via)
 }
 
 fn build_fallback_result(
     article: &JournalArticle,
-    extra_status: Option<&str>,
+    found_oa_copy: bool,
+    extra_context: Option<&str>,
 ) -> FullTextFetchResult {
     let mut sections = Vec::new();
     let abs = article.abstract_text.trim();
@@ -891,16 +958,22 @@ fn build_fallback_result(
         });
     }
 
-    let status_prefix = extra_status
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| format!("{s}. "))
-        .unwrap_or_default();
-
-    let note = format!(
-        "{status_prefix}Full text is not legally available via Open Access for in-app loading. \
-         You can open this paper through your Institutional Proxy / OpenURL resolver, or download \
-         your subscribed PDF and import it into CiteLens to read the full paper in-app."
-    );
+    let note = if found_oa_copy {
+        let via = extra_context
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        format!(
+            "An Open Access link was found{via}, but the publisher or repository did not provide \
+             directly extractable full text in-app. Open the legal OA link in your browser, download \
+             the PDF, and click 'Attach Downloaded PDF' to read it in-app."
+        )
+    } else {
+        "No free Open Access copy found across Unpaywall, OpenAlex, Semantic Scholar, or Europe PMC. \
+         To read this paid journal in-app: open via your Institutional/University Proxy or Perpusnas RI, \
+         download the PDF, and click 'Attach Downloaded PDF'."
+            .to_string()
+    };
 
     FullTextFetchResult {
         journal_id: article.id.clone(),
@@ -1062,8 +1135,10 @@ mod tests {
         assert!(!res.success);
         assert_eq!(res.sections.len(), 1);
         assert_eq!(res.sections[0].heading, "Abstract");
-        assert!(res.note.contains("Institutional Proxy"));
-        assert!(res.note.contains("import"));
+        assert!(res.note.contains("Unpaywall, OpenAlex, Semantic Scholar, or Europe PMC"));
+        assert!(res.note.contains("Institutional/University Proxy"));
+        assert!(res.note.contains("Perpusnas RI"));
+        assert!(res.note.contains("Attach Downloaded PDF"));
     }
 
     #[test]
