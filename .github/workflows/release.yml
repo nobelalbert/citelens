@@ -1,0 +1,131 @@
+name: Release CiteLens (Windows x64)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0). Leave empty to use Cargo.toml version.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build & Publish Windows x64 Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve release tag and version
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          if ($env:EVENT_NAME -eq "workflow_dispatch" -and -not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $rawTag = $env:INPUT_TAG.Trim()
+          } elseif ($env:REF_TYPE -eq "tag") {
+            $rawTag = $env:REF_NAME.Trim()
+          } else {
+            $cargoToml = Get-Content -Path "Cargo.toml" -Raw
+            if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $rawTag = "v$($Matches[1])"
+            } else {
+              throw "Unable to determine version from Cargo.toml"
+            }
+          }
+
+          $version = $rawTag.TrimStart('v', 'V')
+          $releaseTag = "v$version"
+
+          Write-Output "release_tag=$releaseTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Output "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release tag: $releaseTag (version: $version)"
+
+      - name: Run automated tests
+        run: cargo test
+
+      - name: Build optimized Windows release executable
+        run: cargo build --release
+
+      - name: Package release artifacts and SHA-256 checksums
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $binaryPath = Join-Path "target" "release\citelens.exe"
+          if (-not (Test-Path -Path $binaryPath)) {
+            throw "Expected release binary not found at $binaryPath"
+          }
+
+          $distDir = "dist"
+          $stagingDir = Join-Path $distDir "zip-staging"
+          if (Test-Path -Path $distDir) {
+            Remove-Item -Path $distDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
+
+          $exeName = "CiteLens-Windows-x64.exe"
+          $zipName = "CiteLens-v$env:RELEASE_VERSION-Windows-x64.zip"
+          $exeOut = Join-Path $distDir $exeName
+          $zipOut = Join-Path $distDir $zipName
+          $sumsOut = Join-Path $distDir "SHA256SUMS.txt"
+
+          # Standalone portable executable
+          Copy-Item -Path $binaryPath -Destination $exeOut -Force
+
+          # Portable ZIP archive containing CiteLens.exe and README.md
+          Copy-Item -Path $binaryPath -Destination (Join-Path $stagingDir "CiteLens.exe") -Force
+          Copy-Item -Path "README.md" -Destination (Join-Path $stagingDir "README.md") -Force
+          Compress-Archive -Path (Join-Path $stagingDir "*") -DestinationPath $zipOut -CompressionLevel Optimal -Force
+          Remove-Item -Path $stagingDir -Recurse -Force
+
+          # Generate standard lowercase SHA256SUMS.txt (UTF-8 without BOM, LF endings)
+          $artifacts = @($exeName, $zipName)
+          $checksumLines = foreach ($name in $artifacts) {
+            $hash = (Get-FileHash -Path (Join-Path $distDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($sumsOut, ($checksumLines -join "`n") + "`n", $utf8NoBom)
+
+          Write-Host "Packaged artifacts:"
+          Get-ChildItem -Path $distDir | Format-Table Name, Length -AutoSize
+          Write-Host "SHA256SUMS.txt:"
+          Get-Content -Path $sumsOut
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.release_tag }}
+          name: CiteLens ${{ steps.meta.outputs.release_tag }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/CiteLens-Windows-x64.exe
+            dist/CiteLens-v${{ steps.meta.outputs.version }}-Windows-x64.zip
+            dist/SHA256SUMS.txt

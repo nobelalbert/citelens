@@ -1,0 +1,720 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CiteLens — Scholarly Question Search &amp; Highlighted Journal Reader for Windows</title>
+  <meta name="description" content="Ask a research question. Get peer-reviewed journals with the answers already highlighted. Standalone 7.86 MB pure-Rust Windows desktop app with bilingual EN/ID search, block-text highlighting, bookmark folders, and legal multi-repository access.">
+  <meta property="og:title" content="CiteLens — Research questions in. Highlighted journal answers out.">
+  <meta property="og:description" content="Standalone 7.86 MB pure-Rust Windows desktop app for scholarly question search, automatic &amp; block-text answer highlighting, bookmark folders, and multi-question studies.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://github.com/nobelalbert/citelens">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230e141f'/%3E%3Crect x='6' y='8' width='12' height='3' rx='1.5' fill='%23f59e0b'/%3E%3Crect x='6' y='13.5' width='9' height='2.5' rx='1.25' fill='%2394a3b8'/%3E%3Crect x='6' y='18.5' width='7' height='2.5' rx='1.25' fill='%2364748b'/%3E%3Ccircle cx='19.5' cy='18.5' r='6' fill='none' stroke='%2338bdf8' stroke-width='2.5'/%3E%3Cpath d='M24 23l4 4' stroke='%2338bdf8' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <a href="#top" class="brand" aria-label="CiteLens home">
+        <svg class="brand-logo" width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <rect x="1" y="1" width="30" height="30" rx="8" fill="currentColor" fill-opacity="0.1" stroke="currentColor" stroke-opacity="0.22"/>
+          <rect x="6" y="8" width="13" height="3.2" rx="1.6" fill="#f59e0b"/>
+          <rect x="6" y="13.8" width="9.5" height="2.4" rx="1.2" fill="currentColor" fill-opacity="0.72"/>
+          <rect x="6" y="18.6" width="7" height="2.4" rx="1.2" fill="currentColor" fill-opacity="0.45"/>
+          <circle cx="19.5" cy="18.5" r="5.6" stroke="#38bdf8" stroke-width="2.4"/>
+          <path d="M23.7 22.7L27 26" stroke="#38bdf8" stroke-width="2.4" stroke-linecap="round"/>
+        </svg>
+        <span class="brand-name">CiteLens</span>
+        <span class="badge badge-version" id="version-badge">v1.0.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#features">Features</a>
+        <a href="#preview">Preview</a>
+        <a href="#sources">Sources</a>
+        <a href="#download">Download</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+
+      <div class="header-actions">
+        <button type="button" id="theme-toggle" class="btn btn-ghost" aria-label="Toggle light or dark theme">Light</button>
+        <a class="btn btn-primary js-download-exe" href="https://github.com/nobelalbert/citelens/releases/download/v1.0.0/CiteLens-Windows-x64.exe" download>Download .exe</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <!-- Hero Section -->
+    <section class="hero" id="top">
+      <div class="container hero-inner">
+        <div class="eyebrow">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+          </svg>
+          <span>Pure-Rust Native Windows Desktop App &bull; Zero Electron Bloat</span>
+        </div>
+
+        <h1 class="hero-title">Research questions in. <span class="hero-accent">Highlighted journal answers out.</span></h1>
+
+        <p class="hero-subtitle">
+          Ask a research question. Get peer-reviewed journals with the answers already highlighted. CiteLens combines bilingual EN/ID context-aware scholarly search, an in-app full-paper reader, block-text answer highlighting, clean bookmark folders, and multi-question studies in a single native executable.
+        </p>
+
+        <div class="hero-cta">
+          <a class="btn btn-primary btn-lg js-download-exe" href="https://github.com/nobelalbert/citelens/releases/download/v1.0.0/CiteLens-Windows-x64.exe" download>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="7 10 12 15 17 10"></polyline>
+              <line x1="12" y1="15" x2="12" y2="3"></line>
+            </svg>
+            <span class="btn-label-group">
+              <span class="btn-label">Download for Windows (.exe)</span>
+              <span class="btn-sublabel"><span id="exe-size-label">7.86 MB</span> &bull; Standalone x64</span>
+            </span>
+          </a>
+
+          <a class="btn btn-secondary btn-lg js-download-zip" href="https://github.com/nobelalbert/citelens/releases/download/v1.0.0/CiteLens-v1.0.0-Windows-x64.zip" download>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 8v13H3V8"></path>
+              <path d="M1 3h22v5H1z"></path>
+              <path d="M10 12h4"></path>
+            </svg>
+            <span class="btn-label-group">
+              <span class="btn-label">Portable Archive (.zip)</span>
+              <span class="btn-sublabel"><span id="zip-size-label">3.69 MB</span></span>
+            </span>
+          </a>
+
+          <a class="btn btn-ghost btn-lg" href="https://github.com/nobelalbert/citelens" target="_blank" rel="noopener noreferrer">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+            </svg>
+            <span>View Source on GitHub</span>
+          </a>
+        </div>
+
+        <ul class="hero-specs" aria-label="Key technical highlights">
+          <li class="hero-spec-item">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"></rect><rect x="9" y="9" width="6" height="6"></rect><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"></path></svg>
+            <span>7.86 MB Single Binary</span>
+          </li>
+          <li class="hero-spec-item">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path></svg>
+            <span>4 Credible Indexes + 4 Legal OA Sources</span>
+          </li>
+          <li class="hero-spec-item">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+            <span>100% Local Private Storage</span>
+          </li>
+          <li class="hero-spec-item">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
+            <span>Bilingual EN + ID Context</span>
+          </li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- Interactive Desktop Preview Section -->
+    <section class="preview-section" id="preview">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Interactive Workspace Preview</span>
+          <h2>See how CiteLens turns questions into structured literature notes</h2>
+          <p class="section-subtitle">Click between workspace tabs, test bilingual research queries, and switch highlighter brushes directly inside the live mockup below.</p>
+        </div>
+
+        <div class="app-window" role="region" aria-label="Interactive CiteLens desktop workspace preview">
+          <div class="window-titlebar">
+            <div class="window-titlebar-left">
+              <svg class="window-app-icon" width="16" height="16" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+                <rect x="4" y="7" width="14" height="3.5" rx="1.75" fill="#f59e0b"/>
+                <rect x="4" y="13.5" width="10" height="2.5" rx="1.25" fill="currentColor" fill-opacity="0.7"/>
+                <circle cx="20" cy="19" r="5.5" stroke="#38bdf8" stroke-width="2.5"/>
+                <path d="M24 23l3.5 3.5" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/>
+              </svg>
+              <span class="window-title">CiteLens — Scholarly Question &amp; Journal Workspace</span>
+            </div>
+            <div class="window-controls" aria-hidden="true">
+              <span class="window-dot window-dot--min"></span>
+              <span class="window-dot window-dot--max"></span>
+              <span class="window-dot window-dot--close"></span>
+            </div>
+          </div>
+
+          <div class="window-body">
+            <aside class="mock-sidebar" aria-label="Mockup workspace navigation">
+              <div class="mock-sidebar-section">
+                <div class="mock-sidebar-label">WORKSPACE</div>
+                <div class="mock-nav-list" role="tablist" aria-label="CiteLens workspace views">
+                  <button type="button" class="mock-nav-btn is-active" data-mock-tab="search" role="tab" aria-selected="true">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+                    <span>Ask &amp; Search</span>
+                  </button>
+                  <button type="button" class="mock-nav-btn" data-mock-tab="reader" role="tab" aria-selected="false">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"></path><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"></path></svg>
+                    <span>In-App Reader</span>
+                  </button>
+                  <button type="button" class="mock-nav-btn" data-mock-tab="bookmarks" role="tab" aria-selected="false">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+                    <span>Bookmark Folders</span>
+                  </button>
+                  <button type="button" class="mock-nav-btn" data-mock-tab="highlights" role="tab" aria-selected="false">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>
+                    <span>Multi-Question Highlights</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="mock-sidebar-section mock-projects">
+                <div class="mock-sidebar-header">
+                  <span class="mock-sidebar-label">PROJECTS</span>
+                  <span class="mock-hint-badge" title="Right-click a project in CiteLens to rename, export BibTeX, or delete">Right-click</span>
+                </div>
+                <ul class="mock-project-list">
+                  <li class="mock-project-item is-selected">
+                    <span class="mock-project-dot"></span>
+                    <span class="mock-project-name">Thesis: Manufacturing</span>
+                    <span class="mock-project-count">12</span>
+                  </li>
+                  <li class="mock-project-item">
+                    <span class="mock-project-dot mock-project-dot--alt"></span>
+                    <span class="mock-project-name">Praktikum PPC</span>
+                    <span class="mock-project-count">6</span>
+                  </li>
+                </ul>
+              </div>
+            </aside>
+
+            <div class="mock-main">
+              <!-- Tab 1: Ask & Search -->
+              <div class="mock-panel is-active" data-mock-panel="search" role="tabpanel">
+                <div class="mock-search-bar">
+                  <div class="mock-search-input-wrap">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+                    <span id="mock-query-input" class="mock-query-text">definisi kerja assembly dan jenis-jenis nya</span>
+                  </div>
+                  <span class="mock-focus-pill" id="mock-focus-pill">Focus: kerja, assembly &bull; Manufacturing / Machining</span>
+                </div>
+
+                <div class="mock-query-chips" aria-label="Try sample research questions">
+                  <span class="mock-chips-label">Try a question:</span>
+                  <button type="button" class="mock-query-chip is-active" data-mock-query="assembly">definisi kerja assembly dan jenis-jenis nya</button>
+                  <button type="button" class="mock-query-chip" data-mock-query="ppc">Apa definisi dari ppc.</button>
+                  <button type="button" class="mock-query-chip" data-mock-query="fasting">How does intermittent fasting affect insulin sensitivity?</button>
+                </div>
+
+                <div id="mock-results-container" class="mock-results">
+                  <article class="mock-result-card">
+                    <div class="mock-result-meta">
+                      <span class="mock-source-badge">OpenAlex</span>
+                      <span class="mock-oa-badge">Open Access PDF</span>
+                      <span>CIRP Annals &bull; 2021 &bull; 214 citations</span>
+                    </div>
+                    <h3 class="mock-result-title">Fundamentals of Industrial Assembly Systems: Taxonomy, Manual Workplaces, and Flexible Automation</h3>
+                    <p class="mock-result-authors">S. Hu, J. Ko, L. Weyand, H. ElMaraghy &bull; DOI: 10.1016/j.cirp.2021.04.018</p>
+                    <div class="mock-highlight-box">
+                      <span class="mock-highlight-tag">Auto-Highlighted Answer</span>
+                      <p><strong>Assembly work (kerja perakitan)</strong> is defined as the structured joining of two or more discrete manufactured parts into a functional subassembly or finished product. Industrial assembly operations are categorized into three primary types: <strong>manual assembly</strong>, <strong>fixed (dedicated) automated assembly</strong>, and <strong>flexible / hybrid robotic assembly</strong>.</p>
+                    </div>
+                  </article>
+
+                  <article class="mock-result-card">
+                    <div class="mock-result-meta">
+                      <span class="mock-source-badge">Crossref</span>
+                      <span class="mock-oa-badge">Europe PMC / OA</span>
+                      <span>Journal of Manufacturing Systems &bull; 2022 &bull; 98 citations</span>
+                    </div>
+                    <h3 class="mock-result-title">Classification of Mechanical Joining and Assembly Line Balancing in Discrete Production</h3>
+                    <p class="mock-result-authors">R. Bogue, M. Putnik, D. A. Kurniawan &bull; DOI: 10.1016/j.jmsy.2022.02.011</p>
+                    <div class="mock-highlight-box">
+                      <span class="mock-highlight-tag">Auto-Highlighted Answer</span>
+                      <p>Based on joint permanence and workflow layout, assembly processes are divided into <strong>non-permanent mechanical fastening</strong> (bolts, screws, snap-fits), <strong>semi-permanent press fits</strong>, and <strong>permanent joining</strong> (welding, brazing, adhesives), executed across fixed-position, cellular, or paced assembly lines.</p>
+                    </div>
+                  </article>
+                </div>
+              </div>
+
+              <!-- Tab 2: In-App Reader -->
+              <div class="mock-panel" data-mock-panel="reader" role="tabpanel">
+                <div class="mock-reader-toolbar">
+                  <div class="mock-reader-doc-info">
+                    <span class="mock-source-badge">Full Paper Loaded (OA XML)</span>
+                    <strong>Fundamentals of Industrial Assembly Systems (2021)</strong>
+                  </div>
+                  <div class="mock-reader-actions">
+                    <span class="mock-mini-pill">Attach Local PDF</span>
+                    <span class="mock-mini-pill">Copy APA</span>
+                  </div>
+                </div>
+
+                <div class="mock-reader-body">
+                  <div class="mock-reader-paper">
+                    <h4 class="mock-paper-heading">=== 2. TYPES OF ASSEMBLY PROCESSES ===</h4>
+                    <p class="mock-paper-text">
+                      In discrete manufacturing systems, final product quality and unit cost are governed heavily by downstream joining stages, which routinely account for 25% to 50% of total production labor hours.
+                    </p>
+                    <p class="mock-paper-text">
+                      <mark id="mock-selected-passage" class="mock-selected-passage" data-brush="answer">Assembly work is the manufacturing operation in which two or more discrete components are joined mechanically, thermally, or adhesively to form a functional subassembly or final product. Broadly, industrial assembly processes are classified into manual assembly, semi-automated hybrid cells, and fully automated flexible robotic systems depending on volume and product variety.</mark>
+                    </p>
+                    <p class="mock-paper-text">
+                      Selecting the appropriate architecture requires balancing changeover time, operator ergonomics, fixture repeatability, and downstream takt-time constraints across the production line.
+                    </p>
+                  </div>
+
+                  <div class="mock-popover" aria-label="Highlight Selected Passage popover">
+                    <div class="mock-popover-header">
+                      <span class="mock-popover-title">Highlight Selected Passage</span>
+                      <span class="mock-popover-hint">Click a brush to preview</span>
+                    </div>
+
+                    <div class="mock-brush-group" role="group" aria-label="Highlight brush colors">
+                      <button type="button" class="mock-brush-btn is-active" data-brush="answer">Answer Gold</button>
+                      <button type="button" class="mock-brush-btn" data-brush="finding">Key Finding Mint</button>
+                      <button type="button" class="mock-brush-btn" data-brush="method">Methodology Sky</button>
+                      <button type="button" class="mock-brush-btn" data-brush="caveat">Caveat Rose</button>
+                    </div>
+
+                    <div class="mock-popover-meta">
+                      <div class="mock-popover-field">
+                        <span class="mock-field-label">Study Category</span>
+                        <span class="mock-select-pill">Praktikum PPC &amp; Assembly</span>
+                      </div>
+                      <div class="mock-popover-field">
+                        <span class="mock-field-label">Research Question</span>
+                        <span class="mock-question-pill">definisi kerja assembly dan jenis-jenis nya</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 3: Bookmark Folders -->
+              <div class="mock-panel" data-mock-panel="bookmarks" role="tabpanel">
+                <div class="mock-bookmarks-toolbar">
+                  <div class="mock-search-input-wrap mock-search-input-wrap--compact">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+                    <span class="mock-placeholder">Search categories...</span>
+                  </div>
+                  <span class="mock-action-chip mock-action-chip--primary">+ Add Category</span>
+                </div>
+
+                <div class="mock-folder-list">
+                  <div class="mock-folder-row is-active">
+                    <div class="mock-folder-info">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+                      <strong>Tugas Praktikum PPC</strong>
+                      <span class="mock-folder-count">(4 journals)</span>
+                    </div>
+                    <div class="mock-folder-actions">
+                      <span class="mock-action-chip">Open</span>
+                      <span class="mock-action-chip">Copy APA</span>
+                      <span class="mock-action-chip">Copy BibTeX</span>
+                      <span class="mock-action-chip">Rename</span>
+                      <span class="mock-action-chip mock-action-chip--danger">Delete</span>
+                    </div>
+                  </div>
+
+                  <div class="mock-folder-row">
+                    <div class="mock-folder-info">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+                      <strong>General</strong>
+                      <span class="mock-folder-count">(2 journals)</span>
+                    </div>
+                    <div class="mock-folder-actions">
+                      <span class="mock-action-chip">Open</span>
+                      <span class="mock-action-chip">Copy APA</span>
+                      <span class="mock-action-chip">Copy BibTeX</span>
+                      <span class="mock-action-chip">Rename</span>
+                      <span class="mock-action-chip mock-action-chip--danger">Delete</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="mock-citation-card">
+                  <div class="mock-citation-header">
+                    <span class="mock-source-badge">Inside: Tugas Praktikum PPC</span>
+                    <span class="mock-oa-badge">PDF Attached</span>
+                  </div>
+                  <h4>Production Planning and Control in Discrete Assembly Manufacturing: A Systematic Review</h4>
+                  <p class="mock-result-authors">M. Stevenson, L. C. Hendry, B. G. Kingsman &bull; International Journal of Production Research (2020)</p>
+                  <div class="mock-apa-preview">
+                    <code>Stevenson, M., Hendry, L. C., &amp; Kingsman, B. G. (2020). Production planning and control in discrete assembly manufacturing: A systematic review. International Journal of Production Research, 58(4), 1021–1044. https://doi.org/10.1080/00207543.2019.1608378</code>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 4: Multi-Question Highlights -->
+              <div class="mock-panel" data-mock-panel="highlights" role="tabpanel">
+                <div class="mock-study-header">
+                  <div>
+                    <span class="mock-source-badge">Study Category</span>
+                    <h3>Assembly &amp; PPC Study</h3>
+                  </div>
+                  <span class="mock-mini-pill">3 Stacked Questions &bull; 3 Highlighted Passages</span>
+                </div>
+
+                <div class="mock-study-questions">
+                  <div class="mock-question-item is-active">
+                    <span class="mock-question-index">Q1</span>
+                    <span>definisi kerja assembly dan jenis-jenis nya</span>
+                  </div>
+                  <div class="mock-question-item">
+                    <span class="mock-question-index">Q2</span>
+                    <span>Apa definisi dari ppc.</span>
+                  </div>
+                  <div class="mock-question-item">
+                    <span class="mock-question-index">Q3</span>
+                    <span>Bagaimana hubungan line balancing terhadap efisiensi assembly?</span>
+                  </div>
+                </div>
+
+                <div class="mock-highlight-groups">
+                  <div class="mock-saved-highlight" data-brush="answer">
+                    <div class="mock-saved-highlight-meta">
+                      <span class="mock-brush-tag mock-brush-tag--answer">Answer Gold</span>
+                      <span>Q1 &bull; Hu et al., CIRP Annals (2021)</span>
+                    </div>
+                    <p>&ldquo;Assembly work joins discrete components into a subassembly or final product via manual, dedicated automated, or flexible hybrid robotic systems.&rdquo;</p>
+                  </div>
+
+                  <div class="mock-saved-highlight" data-brush="finding">
+                    <div class="mock-saved-highlight-meta">
+                      <span class="mock-brush-tag mock-brush-tag--finding">Key Finding Mint</span>
+                      <span>Q2 &bull; Stevenson et al., IJPR (2020)</span>
+                    </div>
+                    <p>&ldquo;Production Planning and Control (PPC) coordinates demand forecasting, capacity loading, material release, and shop-floor scheduling to meet due dates while minimizing WIP.&rdquo;</p>
+                  </div>
+
+                  <div class="mock-saved-highlight" data-brush="method">
+                    <div class="mock-saved-highlight-meta">
+                      <span class="mock-brush-tag mock-brush-tag--method">Methodology Sky</span>
+                      <span>Q3 &bull; Bogue et al., J. Manuf. Syst. (2022)</span>
+                    </div>
+                    <p>&ldquo;Precedence-graph line balancing reduced workstation idle variance by 18.4% across mixed-model assembly cells evaluated over 120 production shifts.&rdquo;</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Core Features Bento Grid -->
+    <section class="features-section" id="features">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Built for Deep Literature Work</span>
+          <h2>Everything from research question to verified citation in one workspace</h2>
+          <p class="section-subtitle">No browser tab overload, no heavy web wrappers, and no scattered PDF notes.</p>
+        </div>
+
+        <div class="bento-grid">
+          <article class="feature-card feature-card--wide">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
+            </div>
+            <h3>Context-Aware Bilingual Search (EN + ID)</h3>
+            <p>Ask natural research questions in English or Indonesian. CiteLens extracts domain focus terms, expands acronyms accurately (such as PPC in manufacturing vs. medicine), and queries four live scholarly databases simultaneously so relevant peer-reviewed papers rise to the top immediately.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>
+            </div>
+            <h3>Automatic &amp; Block-Text Highlighting</h3>
+            <p>Relevant answer sentences are highlighted automatically in search results, while drag-select block highlighting inside the reader lets you tag passages in Answer Gold, Key Finding Mint, Methodology Sky, or Caveat Rose.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+            </div>
+            <h3>Clean Bookmark Citation Folders</h3>
+            <p>Organize saved journals into searchable topic folders for every thesis chapter or lab report. Copy individual or folder-wide citations in APA, BibTeX, or RIS in one click.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
+            </div>
+            <h3>Multi-Question Highlight Studies</h3>
+            <p>Group multiple related research questions inside a single Study Category. Every saved highlight stays bound to its exact question, journal metadata, and DOI for fast literature synthesis.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"></path><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"></path></svg>
+            </div>
+            <h3>In-App Full Paper Reader &amp; Local PDF Attach</h3>
+            <p>Read structured open-access full text directly inside CiteLens without switching apps, or attach any legally downloaded publisher/library PDF in one click to extract and highlight its full text locally.</p>
+          </article>
+
+          <article class="feature-card feature-card--wide">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
+            </div>
+            <h3>Pure-Rust Native Windows Performance</h3>
+            <p>Compiled to a single ~7.86 MB native x64 binary with GPU-accelerated rendering and instant cold launch. Zero Electron RAM overhead, no mandatory cloud account, and 100% local private storage under your Windows <code>%APPDATA%</code> directory.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Credible Sources & Legal Access Section -->
+    <section class="sources-section" id="sources">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Credible &amp; Compliant by Design</span>
+          <h2>Peer-reviewed discovery paired with 100% legal full-text pathways</h2>
+          <p class="section-subtitle">CiteLens queries trusted academic indexes and resolves open-access or institutional access cleanly—never scraping or bypassing publisher paywalls.</p>
+        </div>
+
+        <div class="sources-grid">
+          <div class="source-column">
+            <div class="source-column-header">
+              <span class="badge">Discovery Layer</span>
+              <h3>4 Live Scholarly Indexes</h3>
+              <p>Federated live search across open bibliographic metadata with citation counts, DOIs, and abstracts.</p>
+            </div>
+
+            <ul class="source-list">
+              <li class="source-item">
+                <div class="source-item-title">OpenAlex</div>
+                <p>250M+ scholarly works with rich concept tagging, citation counts, and repository links.</p>
+              </li>
+              <li class="source-item">
+                <div class="source-item-title">Crossref</div>
+                <p>Authoritative DOI registry covering major peer-reviewed journals and conference proceedings.</p>
+              </li>
+              <li class="source-item">
+                <div class="source-item-title">Europe PMC / PubMed</div>
+                <p>Biomedical and life sciences literature with structured full-text XML where open access.</p>
+              </li>
+              <li class="source-item">
+                <div class="source-item-title">arXiv</div>
+                <p>Open physics, computer science, engineering, and quantitative preprints with direct PDF access.</p>
+              </li>
+            </ul>
+
+            <div class="source-optional-note">
+              <strong>Optional Official Publisher APIs:</strong> Bring your own official <strong>Elsevier (Scopus / ScienceDirect)</strong> and <strong>Springer Nature</strong> API keys in Settings to enrich metadata and authorized full-text lookups.
+            </div>
+          </div>
+
+          <div class="source-column">
+            <div class="source-column-header">
+              <span class="badge">Full-Text Layer</span>
+              <h3>4-Source Legal OA + Library Access</h3>
+              <p>Automatic legal open-access resolution plus streamlined campus, national library, and local PDF workflows.</p>
+            </div>
+
+            <ul class="source-list">
+              <li class="source-item">
+                <div class="source-item-title">Unpaywall &amp; OpenAlex Repositories</div>
+                <p>Locates author-accepted manuscripts and gold/green open-access PDFs from verified repositories.</p>
+              </li>
+              <li class="source-item">
+                <div class="source-item-title">Semantic Scholar <code>openAccessPdf</code> &amp; Europe PMC XML</div>
+                <p>Retrieves clean structured full-text XML and direct legal open-access PDFs for in-app reading.</p>
+              </li>
+              <li class="source-item">
+                <div class="source-item-title">Perpusnas RI e-Resources &amp; Institutional EZproxy / OpenURL</div>
+                <p>Open subscription journals directly through your university library proxy or Indonesia&rsquo;s Perpusnas RI portal.</p>
+              </li>
+              <li class="source-item">
+                <div class="source-item-title">1-Click Attach Downloaded PDF</div>
+                <p>Already downloaded a paper via your campus library? Attach the local PDF in one click to read and highlight it right inside CiteLens.</p>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Download & Verification Section -->
+    <section class="download-section" id="download">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Download CiteLens v1.0.0</span>
+          <h2>Ready in seconds on Windows 10 &amp; 11</h2>
+          <p class="section-subtitle">Choose the standalone executable or portable ZIP archive, and verify integrity using the official SHA-256 checksums.</p>
+        </div>
+
+        <div class="download-grid">
+          <article class="download-card download-card--recommended">
+            <div class="download-card-header">
+              <div>
+                <span class="badge badge-recommended">Recommended</span>
+                <h3>Standalone Windows Executable</h3>
+              </div>
+              <span class="download-size">7.86 MB</span>
+            </div>
+            <p class="download-desc">Single self-contained <code>CiteLens-Windows-x64.exe</code> binary for Windows 10 / 11 (64-bit x64). Double-click to launch immediately—no installer wizard required.</p>
+
+            <a class="btn btn-primary btn-block js-download-exe" href="https://github.com/nobelalbert/citelens/releases/download/v1.0.0/CiteLens-Windows-x64.exe" download>
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+              <span>Download CiteLens-Windows-x64.exe</span>
+            </a>
+
+            <div class="checksum-box">
+              <div class="checksum-header">
+                <span class="checksum-label">SHA-256 Checksum</span>
+                <button type="button" class="btn btn-sm btn-ghost js-copy-btn" data-copy-target="#exe-sha256">Copy SHA-256</button>
+              </div>
+              <code id="exe-sha256">500e62058226f52e0e2af88d0d6a0a0b4fa42696314abe817aeec66fadc8329c</code>
+            </div>
+          </article>
+
+          <article class="download-card">
+            <div class="download-card-header">
+              <div>
+                <span class="badge">Portable Archive</span>
+                <h3>Portable ZIP Package</h3>
+              </div>
+              <span class="download-size">3.69 MB</span>
+            </div>
+            <p class="download-desc">Compressed <code>CiteLens-v1.0.0-Windows-x64.zip</code> archive for USB drives, restricted downloads, or fast extraction on Windows 10 / 11 (64-bit x64).</p>
+
+            <a class="btn btn-secondary btn-block js-download-zip" href="https://github.com/nobelalbert/citelens/releases/download/v1.0.0/CiteLens-v1.0.0-Windows-x64.zip" download>
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8v13H3V8"></path><path d="M1 3h22v5H1z"></path><path d="M10 12h4"></path></svg>
+              <span>Download CiteLens-v1.0.0-Windows-x64.zip</span>
+            </a>
+
+            <div class="checksum-box">
+              <div class="checksum-header">
+                <span class="checksum-label">SHA-256 Checksum</span>
+                <button type="button" class="btn btn-sm btn-ghost js-copy-btn" data-copy-target="#zip-sha256">Copy SHA-256</button>
+              </div>
+              <code id="zip-sha256">82e18b1b3a606145a8a802dcf0d41f57c2bd0be6c46a78beddfa6e6467c42180</code>
+            </div>
+          </article>
+        </div>
+
+        <div class="release-links-bar">
+          <a href="https://github.com/nobelalbert/citelens/releases/download/v1.0.0/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">Download SHA256SUMS.txt</a>
+          <span aria-hidden="true">&bull;</span>
+          <a href="https://github.com/nobelalbert/citelens/releases/latest" target="_blank" rel="noopener noreferrer">All Release Assets on GitHub</a>
+        </div>
+
+        <div class="build-source-panel">
+          <div class="build-source-header">
+            <div>
+              <h3>Prefer to build from source?</h3>
+              <p>Compile directly from the public Rust repository using Cargo.</p>
+            </div>
+            <button type="button" class="btn btn-sm btn-ghost js-copy-btn" data-copy-target="#build-source-cmd">Copy Command</button>
+          </div>
+          <div class="code-box">
+            <pre><code id="build-source-cmd">git clone https://github.com/nobelalbert/citelens.git &amp;&amp; cd citelens &amp;&amp; cargo build --release</code></pre>
+          </div>
+        </div>
+
+        <div class="requirements-strip" aria-label="System requirements">
+          <div class="req-item">
+            <span class="req-label">OS</span>
+            <strong>Windows 10 / 11 (64-bit x64)</strong>
+          </div>
+          <div class="req-item">
+            <span class="req-label">Graphics</span>
+            <strong>OpenGL 2.0+ (integrated or discrete)</strong>
+          </div>
+          <div class="req-item">
+            <span class="req-label">Disk Space</span>
+            <strong>~15 MB including local index cache</strong>
+          </div>
+          <div class="req-item">
+            <span class="req-label">Runtimes</span>
+            <strong>None required (pure-Rust binary)</strong>
+          </div>
+        </div>
+
+        <div class="smartscreen-note" role="note">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
+          <p><strong>Windows SmartScreen Note:</strong> Because CiteLens is a free, open-source project without a paid Authenticode certificate, Windows Defender SmartScreen may display <em>&ldquo;Windows protected your PC&rdquo;</em> on first launch. Click <strong>More info &rarr; Run anyway</strong>, verify the SHA-256 checksum above, or inspect and build the source code yourself.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- FAQ Section -->
+    <section class="faq-section" id="faq">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Frequently Asked Questions</span>
+          <h2>Quick answers before you install</h2>
+        </div>
+
+        <div class="faq-list">
+          <details class="faq-item">
+            <summary>How does CiteLens access paid journals?</summary>
+            <div class="faq-answer">
+              <p>CiteLens never bypasses paywalls. It first searches 4 legal open-access sources (Unpaywall, OpenAlex repositories, Semantic Scholar <code>openAccessPdf</code>, and Europe PMC XML) for free full-text versions. For subscription-only articles, you can open them via your institutional EZproxy / OpenURL or Perpusnas RI e-Resources, add optional official Elsevier or Springer Nature API keys, or attach any legally downloaded PDF directly into the in-app reader in one click.</p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>Why is the download only 7.86 MB?</summary>
+            <div class="faq-answer">
+              <p>CiteLens is written in pure Rust with a native GPU-accelerated desktop UI instead of bundling Chromium and Node.js like Electron apps. The result is a single 7.86 MB executable (3.69 MB zipped) that launches almost instantaneously and uses a fraction of the RAM.</p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>Does Windows SmartScreen show a warning on unsigned open-source .exe files?</summary>
+            <div class="faq-answer">
+              <p>Yes, Windows SmartScreen routinely flags newly released unsigned open-source binaries until they build reputation. You can verify the file&rsquo;s SHA-256 hash against our published <code>SHA256SUMS.txt</code>, click <strong>More info &rarr; Run anyway</strong>, or compile CiteLens directly from the open GitHub repository with <code>cargo build --release</code>.</p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>Where is my research data stored?</summary>
+            <div class="faq-answer">
+              <p>Everything—your bookmark folders, multi-question highlight studies, attached PDF references, and optional API keys—is stored 100% locally on your Windows machine inside <code>%APPDATA%</code>. CiteLens requires no account and never uploads your personal notes to external servers.</p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>Can I cite in APA, BibTeX, and RIS?</summary>
+            <div class="faq-answer">
+              <p>Yes. You can copy formatted APA citations, BibTeX entries, or RIS files for any individual paper—or export an entire Bookmark Folder at once to drop straight into Word, Zotero, Mendeley, or LaTeX.</p>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <a href="#top" class="brand">
+          <svg class="brand-logo" width="22" height="22" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <rect x="1" y="1" width="30" height="30" rx="8" fill="currentColor" fill-opacity="0.1" stroke="currentColor" stroke-opacity="0.22"/>
+            <rect x="6" y="8" width="13" height="3.2" rx="1.6" fill="#f59e0b"/>
+            <rect x="6" y="13.8" width="9.5" height="2.4" rx="1.2" fill="currentColor" fill-opacity="0.72"/>
+            <circle cx="19.5" cy="18.5" r="5.6" stroke="#38bdf8" stroke-width="2.4"/>
+            <path d="M23.7 22.7L27 26" stroke="#38bdf8" stroke-width="2.4" stroke-linecap="round"/>
+          </svg>
+          <span class="brand-name">CiteLens</span>
+        </a>
+        <p class="footer-tagline">Ask a research question. Get peer-reviewed journals with the answers already highlighted.</p>
+      </div>
+
+      <div class="footer-links">
+        <a href="https://github.com/nobelalbert/citelens" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
+        <a href="https://github.com/nobelalbert/citelens/releases/latest" target="_blank" rel="noopener noreferrer">Latest Release (v1.0.0)</a>
+        <a href="https://github.com/nobelalbert/citelens/releases/download/v1.0.0/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA256SUMS.txt</a>
+        <a href="#top">Back to top</a>
+      </div>
+    </div>
+    <div class="container footer-bottom">
+      <p>CiteLens v1.0.0 &bull; Pure-Rust Windows Desktop Application &bull; Windows 10 / 11 (64-bit x64)</p>
+    </div>
+  </footer>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
