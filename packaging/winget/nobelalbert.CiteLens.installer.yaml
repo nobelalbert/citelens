@@ -9,10 +9,6 @@ Commands:
 Installers:
 - Architecture: x64
   InstallerUrl: https://github.com/nobelalbert/citelens/releases/download/v1.1.0/CiteLens-Windows-x64.exe
-  # After the v1.1.0 GitHub Release CI publishes, download SHA256SUMS.txt from
-  # https://github.com/nobelalbert/citelens/releases/tag/v1.1.0, copy the 64-character
-  # SHA-256 hash for CiteLens-Windows-x64.exe, and replace the placeholder below
-  # before running `winget validate --manifest packaging\winget` and submitting to microsoft/winget-pkgs.
-  InstallerSha256: REPLACE_WITH_RELEASE_V1_1_0_SHA256
+  InstallerSha256: 40070FD204D9CBE93F9A7A875680234520525D79B45D0AB31224E306AFAB90C9
 ManifestType: installer
 ManifestVersion: 1.9.0
