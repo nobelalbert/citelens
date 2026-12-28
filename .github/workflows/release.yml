@@ -114,9 +114,9 @@ jobs:
 
           Write-Output "mode=$mode" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Sign binary with Microsoft Azure Trusted Signing
+      - name: Sign binary with Microsoft Azure Artifact Signing
         if: steps.signing.outputs.mode == 'azure'
-        uses: azure/trusted-signing-action@v0.5.8
+        uses: azure/artifact-signing-action@v2.0.0
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
