@@ -531,7 +531,7 @@
     }
     const mb = bytes / (1024 * 1024);
     if (mb >= 1) {
-      return mb.toFixed(1) + ' MB';
+      return mb.toFixed(2) + ' MB';
     }
     const kb = bytes / 1024;
     if (kb >= 1) {
@@ -574,8 +574,67 @@
     );
   }
 
+  function extractSha256FromDigest(digest) {
+    if (typeof digest !== 'string') return null;
+    const trimmed = digest.trim();
+    const stripped = trimmed.toLowerCase().startsWith('sha256:')
+      ? trimmed.slice(7).trim()
+      : trimmed;
+    if (/^[a-f0-9]{64}$/i.test(stripped)) {
+      return stripped.toLowerCase();
+    }
+    return null;
+  }
+
+  function releaseIndicatesAuthenticodeSigned(releaseBody) {
+    if (typeof releaseBody !== 'string' || !releaseBody.trim()) return false;
+    const hasAuthenticodePhrase = /\bauthenticode\s+signed\b/i.test(releaseBody);
+    if (!hasAuthenticodePhrase) return false;
+    const hasNegation =
+      /\b(?:not|no|without|pending|unsigned|un-signed)\b[^.\n]{0,32}\bauthenticode\s+signed\b/i.test(
+        releaseBody
+      );
+    return !hasNegation;
+  }
+
+  function updateTrustSigningStatus(releaseBody) {
+    const badgeEl = document.getElementById('trust-signing-badge');
+    const detailEl = document.getElementById('trust-signing-detail');
+    if (!badgeEl && !detailEl) return;
+
+    const isAuthenticodeSigned = releaseIndicatesAuthenticodeSigned(releaseBody);
+
+    if (badgeEl) {
+      badgeEl.textContent = isAuthenticodeSigned
+        ? 'Authenticode Signed + SLSA Attested'
+        : 'SLSA Build Provenance Attested (Open-Source CI Build)';
+      badgeEl.classList.toggle('is-authenticode-signed', isAuthenticodeSigned);
+    }
+
+    if (detailEl) {
+      detailEl.textContent = isAuthenticodeSigned
+        ? 'Authenticode Signed & SLSA Build Provenance Attested — verified Windows publisher signature plus cryptographic GitHub Actions build attestation.'
+        : 'SLSA Build Provenance Attested (Open-Source CI Build) — compiled transparently on GitHub Actions windows-latest and cryptographically linked to this public repository.';
+    }
+  }
+
+  function setOfflineHashFallback() {
+    const exeHashEl = document.getElementById('exe-sha256');
+    const zipHashEl = document.getElementById('zip-sha256');
+    const fallbackNote = 'See SHA256SUMS.txt in GitHub Release';
+    if (exeHashEl && /^Syncing live/i.test(exeHashEl.textContent || '')) {
+      exeHashEl.textContent = fallbackNote;
+    }
+    if (zipHashEl && /^Syncing live/i.test(zipHashEl.textContent || '')) {
+      zipHashEl.textContent = fallbackNote;
+    }
+  }
+
   function initLiveReleaseUpdater() {
-    if (typeof window.fetch !== 'function') return;
+    if (typeof window.fetch !== 'function') {
+      setOfflineHashFallback();
+      return;
+    }
 
     const controller =
       typeof window.AbortController === 'function'
@@ -598,6 +657,7 @@
       })
       .then(function (release) {
         if (!release || !Array.isArray(release.assets) || release.assets.length === 0) {
+          setOfflineHashFallback();
           return;
         }
 
@@ -619,35 +679,144 @@
           );
         });
 
-        if (!exeAsset && !zipAsset) return;
+        const sumsAsset = release.assets.find(function (asset) {
+          return (
+            asset &&
+            typeof asset.name === 'string' &&
+            asset.name.toLowerCase() === 'sha256sums.txt' &&
+            isSafeGitHubDownloadUrl(asset.browser_download_url)
+          );
+        });
+
+        const verifyScriptAsset = release.assets.find(function (asset) {
+          return (
+            asset &&
+            typeof asset.name === 'string' &&
+            asset.name.toLowerCase() === 'verify-download.ps1' &&
+            isSafeGitHubDownloadUrl(asset.browser_download_url)
+          );
+        });
+
+        if (!exeAsset && !zipAsset) {
+          setOfflineHashFallback();
+          return;
+        }
 
         updateVersionBadge(
           document.getElementById('version-badge'),
           release.tag_name
         );
+        updateVersionBadge(
+          document.getElementById('download-version-eyebrow'),
+          release.tag_name
+        );
+        document.querySelectorAll('.js-version-text').forEach(function (el) {
+          updateVersionBadge(el, release.tag_name);
+        });
+
+        updateTrustSigningStatus(release.body);
+
+        if (sumsAsset) {
+          document.querySelectorAll('.js-download-sums').forEach(function (link) {
+            link.setAttribute('href', sumsAsset.browser_download_url);
+          });
+        }
+
+        if (verifyScriptAsset) {
+          document
+            .querySelectorAll('.js-download-verify-script')
+            .forEach(function (link) {
+              link.setAttribute('href', verifyScriptAsset.browser_download_url);
+            });
+        }
 
         if (exeAsset) {
+          const exeSize = formatBytes(exeAsset.size);
+          const exeName = exeAsset.name || 'CiteLens-Windows-x64.exe';
+
           document.querySelectorAll('.js-download-exe').forEach(function (link) {
             link.setAttribute('href', exeAsset.browser_download_url);
           });
-          updateSizeLabel(
-            document.getElementById('exe-size-label'),
-            formatBytes(exeAsset.size)
-          );
+          updateSizeLabel(document.getElementById('exe-size-label'), exeSize);
+          updateSizeLabel(document.getElementById('card-exe-size'), exeSize);
+
+          const exeFilenameEl = document.getElementById('exe-card-filename');
+          if (exeFilenameEl) {
+            exeFilenameEl.textContent = exeName;
+          }
+
+          const exeBtnLabel = document.getElementById('exe-download-btn-label');
+          if (exeBtnLabel) {
+            exeBtnLabel.textContent = 'Download ' + exeName;
+          }
+
+          const ghAttestCmd = document.getElementById('gh-attest-cmd');
+          if (ghAttestCmd) {
+            ghAttestCmd.textContent =
+              'gh attestation verify ' + exeName + ' --repo nobelalbert/citelens';
+          }
+
+          const exeSha256 = extractSha256FromDigest(exeAsset.digest);
+          if (exeSha256) {
+            const exeHashEl = document.getElementById('exe-sha256');
+            if (exeHashEl) {
+              exeHashEl.textContent = exeSha256;
+            }
+
+            const vtLink = document.getElementById('virustotal-link');
+            if (vtLink) {
+              vtLink.setAttribute(
+                'href',
+                'https://www.virustotal.com/gui/file/' + exeSha256
+              );
+            }
+
+            const psVerifyCmd = document.getElementById('ps-verify-cmd');
+            if (psVerifyCmd) {
+              psVerifyCmd.textContent =
+                "(Get-FileHash .\\" +
+                exeName +
+                " -Algorithm SHA256).Hash -ieq '" +
+                exeSha256 +
+                "'";
+            }
+          }
         }
 
         if (zipAsset) {
+          const zipSize = formatBytes(zipAsset.size);
+          const zipName = zipAsset.name || 'CiteLens-v1.1.0-Windows-x64.zip';
+
           document.querySelectorAll('.js-download-zip').forEach(function (link) {
             link.setAttribute('href', zipAsset.browser_download_url);
           });
-          updateSizeLabel(
-            document.getElementById('zip-size-label'),
-            formatBytes(zipAsset.size)
-          );
+          updateSizeLabel(document.getElementById('zip-size-label'), zipSize);
+          updateSizeLabel(document.getElementById('card-zip-size'), zipSize);
+
+          const zipFilenameEl = document.getElementById('zip-card-filename');
+          if (zipFilenameEl) {
+            zipFilenameEl.textContent = zipName;
+          }
+
+          const zipBtnLabel = document.getElementById('zip-download-btn-label');
+          if (zipBtnLabel) {
+            zipBtnLabel.textContent = 'Download ' + zipName;
+          }
+
+          const zipSha256 = extractSha256FromDigest(zipAsset.digest);
+          if (zipSha256) {
+            const zipHashEl = document.getElementById('zip-sha256');
+            if (zipHashEl) {
+              zipHashEl.textContent = zipSha256;
+            }
+          }
         }
+
+        setOfflineHashFallback();
       })
       .catch(function () {
-        // Silently keep hardcoded v1.0.0 defaults when private (404), rate-limited, or offline.
+        // Silently keep hardcoded v1.1.0 defaults when private (404), rate-limited, or offline.
+        setOfflineHashFallback();
       })
       .finally(function () {
         if (timeoutId !== null) {

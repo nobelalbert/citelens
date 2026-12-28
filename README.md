@@ -23,6 +23,16 @@
   - Built-in **Institutional EZproxy** & **OpenURL Link Resolver** configuration so you can open subscription journals through your university/organization library.
   - **Local PDF / BibTeX / RIS Import**: Import legally purchased or institutional PDFs (with built-in pure-Rust text extraction and DOI detection) so they become searchable alongside live web journals.
 
+## Verified Downloads & Security
+
+- **Download Page:** [nobelalbert.github.io/citelens](https://nobelalbert.github.io/citelens/) (standalone Windows x64 `.exe`, portable `.zip`, and `SHA256SUMS.txt`)
+- **Cryptographic Build Provenance:** Every official release is built publicly on GitHub-hosted `windows-latest` runners and attested with Sigstore SLSA provenance — inspect the public ledger at [github.com/nobelalbert/citelens/attestations](https://github.com/nobelalbert/citelens/attestations) or verify locally with:
+  ```powershell
+  gh attestation verify CiteLens-Windows-x64.exe --repo nobelalbert/citelens
+  ```
+- **One-Click Local Verification:** Run [`scripts/verify-download.ps1`](scripts/verify-download.ps1) to verify SHA-256 checksums, Authenticode status, and GitHub build attestations automatically.
+- **Full Verification & Code-Signing Guide:** See [`docs/VERIFICATION.md`](docs/VERIFICATION.md) for 3-step download verification, an explanation of Windows SmartScreen, and maintainer instructions for activating Authenticode signing and Winget distribution.
+
 ## Build & Run on Windows
 
 Make sure `%USERPROFILE%\.cargo\bin` is in your `PATH`, then run:

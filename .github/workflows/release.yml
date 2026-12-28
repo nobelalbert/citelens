@@ -13,6 +13,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -70,7 +72,119 @@ jobs:
       - name: Build optimized Windows release executable
         run: cargo build --release
 
+      - name: Detect Authenticode signing configuration
+        id: signing
+        shell: pwsh
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          AZURE_TRUSTED_SIGNING_PROFILE: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
+          WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $hasAzure = (
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_TENANT_ID) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_ID) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_SECRET) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_TRUSTED_SIGNING_ENDPOINT) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_TRUSTED_SIGNING_ACCOUNT) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_TRUSTED_SIGNING_PROFILE)
+          )
+
+          $hasPfx = (
+            -not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_BASE64) -and
+            -not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD)
+          )
+
+          if ($hasAzure) {
+            $mode = 'azure'
+            Write-Host "Authenticode signing enabled: Microsoft Azure Trusted Signing"
+          } elseif ($hasPfx) {
+            $mode = 'pfx'
+            Write-Host "Authenticode signing enabled: CA Code-Signing Certificate (PFX/P12)"
+          } else {
+            $mode = 'none'
+            Write-Host "Authenticode signing skipped: no signing secrets configured (SLSA Build Provenance will still be generated)"
+          }
+
+          Write-Output "mode=$mode" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Sign binary with Microsoft Azure Trusted Signing
+        if: steps.signing.outputs.mode == 'azure'
+        uses: azure/trusted-signing-action@v0.5.8
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}/target/release/citelens.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Sign binary with CA Certificate (PFX/P12)
+        if: steps.signing.outputs.mode == 'pfx'
+        shell: pwsh
+        env:
+          WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $tempDir = if (-not [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+          $tempPfx = Join-Path $tempDir ("citelens-signing-" + [System.Guid]::NewGuid().ToString("N") + ".pfx")
+
+          try {
+            $certBytes = [System.Convert]::FromBase64String($env:WINDOWS_CERT_BASE64.Trim())
+            [System.IO.File]::WriteAllBytes($tempPfx, $certBytes)
+            & ".\scripts\sign-release.ps1" `
+              -FilePath "target\release\citelens.exe" `
+              -PfxPath $tempPfx `
+              -PfxPassword $env:WINDOWS_CERT_PASSWORD `
+              -TimestampUrl "http://timestamp.digicert.com"
+          } finally {
+            if (Test-Path -Path $tempPfx) {
+              try {
+                $length = (Get-Item -Path $tempPfx).Length
+                if ($length -gt 0) {
+                  [System.IO.File]::WriteAllBytes($tempPfx, (New-Object byte[] $length))
+                }
+              } catch {
+                # Best-effort overwrite before removal
+              }
+              Remove-Item -Path $tempPfx -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Verify Authenticode signature
+        if: steps.signing.outputs.mode != 'none'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $binaryPath = Join-Path "target" "release\citelens.exe"
+          $sig = Get-AuthenticodeSignature -FilePath $binaryPath
+          if ($sig.Status -ne 'Valid') {
+            throw "Authenticode signature verification failed for $binaryPath. Status: $($sig.Status) - $($sig.StatusMessage)"
+          }
+
+          Write-Host "Verified Authenticode signature on $binaryPath"
+          Write-Host "  Subject    : $($sig.SignerCertificate.Subject)"
+          Write-Host "  Issuer     : $($sig.SignerCertificate.Issuer)"
+          Write-Host "  Thumbprint : $($sig.SignerCertificate.Thumbprint)"
+          if ($null -ne $sig.TimeStamperCertificate) {
+            Write-Host "  Timestamp  : $($sig.TimeStamperCertificate.Subject)"
+          }
+
       - name: Package release artifacts and SHA-256 checksums
+        id: package
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
@@ -91,41 +205,143 @@ jobs:
 
           $exeName = "CiteLens-Windows-x64.exe"
           $zipName = "CiteLens-v$env:RELEASE_VERSION-Windows-x64.zip"
+          $verifyScriptName = "verify-download.ps1"
           $exeOut = Join-Path $distDir $exeName
           $zipOut = Join-Path $distDir $zipName
+          $verifyOut = Join-Path $distDir $verifyScriptName
           $sumsOut = Join-Path $distDir "SHA256SUMS.txt"
 
-          # Standalone portable executable
+          # Standalone portable executable (signed if signing was configured)
           Copy-Item -Path $binaryPath -Destination $exeOut -Force
 
-          # Portable ZIP archive containing CiteLens.exe and README.md
+          # Standalone user verification script
+          Copy-Item -Path (Join-Path "scripts" "verify-download.ps1") -Destination $verifyOut -Force
+
+          # Portable ZIP archive containing CiteLens.exe, README.md, and verification docs if present
           Copy-Item -Path $binaryPath -Destination (Join-Path $stagingDir "CiteLens.exe") -Force
           Copy-Item -Path "README.md" -Destination (Join-Path $stagingDir "README.md") -Force
+          if (Test-Path -Path "docs\VERIFICATION.md") {
+            Copy-Item -Path "docs\VERIFICATION.md" -Destination (Join-Path $stagingDir "VERIFICATION.md") -Force
+          }
+          if (Test-Path -Path "VERIFY.txt") {
+            Copy-Item -Path "VERIFY.txt" -Destination (Join-Path $stagingDir "VERIFY.txt") -Force
+          }
           Compress-Archive -Path (Join-Path $stagingDir "*") -DestinationPath $zipOut -CompressionLevel Optimal -Force
           Remove-Item -Path $stagingDir -Recurse -Force
 
-          # Generate standard lowercase SHA256SUMS.txt (UTF-8 without BOM, LF endings)
-          $artifacts = @($exeName, $zipName)
-          $checksumLines = foreach ($name in $artifacts) {
-            $hash = (Get-FileHash -Path (Join-Path $distDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $name"
-          }
+          # Compute SHA-256 checksums AFTER signing so hashes always match final distributed artifacts
+          $exeHash = (Get-FileHash -Path $exeOut -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Path $zipOut -Algorithm SHA256).Hash.ToLowerInvariant()
+          $verifyHash = (Get-FileHash -Path $verifyOut -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          $checksumLines = @(
+            "$exeHash  $exeName",
+            "$zipHash  $zipName",
+            "$verifyHash  $verifyScriptName"
+          )
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           [System.IO.File]::WriteAllText($sumsOut, ($checksumLines -join "`n") + "`n", $utf8NoBom)
+
+          Write-Output "exe_name=$exeName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Output "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Output "exe_sha256=$exeHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Output "zip_sha256=$zipHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Output "verify_sha256=$verifyHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
           Write-Host "Packaged artifacts:"
           Get-ChildItem -Path $distDir | Format-Table Name, Length -AutoSize
           Write-Host "SHA256SUMS.txt:"
           Get-Content -Path $sumsOut
 
+      - name: Generate SLSA Build Provenance Attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/CiteLens-Windows-x64.exe
+            dist/CiteLens-v${{ steps.meta.outputs.version }}-Windows-x64.zip
+
+      - name: Generate release notes with verification details
+        shell: pwsh
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          EXE_NAME: ${{ steps.package.outputs.exe_name }}
+          ZIP_NAME: ${{ steps.package.outputs.zip_name }}
+          EXE_SHA256: ${{ steps.package.outputs.exe_sha256 }}
+          ZIP_SHA256: ${{ steps.package.outputs.zip_sha256 }}
+          VERIFY_SHA256: ${{ steps.package.outputs.verify_sha256 }}
+          REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          if ($env:SIGNING_MODE -ne 'none') {
+            $statusBadge = "Authenticode Signed + SLSA Build Provenance Attested"
+            $statusNote = "This release binary is digitally signed with a trusted Authenticode certificate (SHA-256 + RFC 3161 timestamp) and cryptographically attested via GitHub SLSA Build Provenance."
+          } else {
+            $statusBadge = "SLSA Build Provenance Attested (Unsigned Open-Source CI Build)"
+            $statusNote = "This release was compiled cleanly from public source on GitHub-hosted Windows runners and cryptographically attested via GitHub SLSA Build Provenance. Windows SmartScreen may prompt until Authenticode signing credentials are configured."
+          }
+
+          $repoSlug = if (-not [string]::IsNullOrWhiteSpace($env:REPO)) { $env:REPO } else { "nobelalbert/citelens" }
+          $vtUrl = "https://www.virustotal.com/gui/file/$env:EXE_SHA256"
+          $attestationsUrl = "https://github.com/$repoSlug/attestations"
+
+          $notes = @"
+          ## Signing & Verification Status
+
+          **Status:** $statusBadge
+
+          $statusNote
+
+          ## SHA-256 Checksums
+
+          | Artifact | SHA-256 |
+          | --- | --- |
+          | ``$env:EXE_NAME`` | ``$env:EXE_SHA256`` |
+          | ``$env:ZIP_NAME`` | ``$env:ZIP_SHA256`` |
+          | ``verify-download.ps1`` | ``$env:VERIFY_SHA256`` |
+
+          ## Verify Your Download
+
+          **1. Quick SHA-256 check (Windows PowerShell):**
+
+          ``````powershell
+          Get-FileHash .\$env:EXE_NAME -Algorithm SHA256
+          ``````
+
+          **2. Automated verification script (checksum + Authenticode + SLSA attestation):**
+
+          ``````powershell
+          .\verify-download.ps1 -FilePath .\$env:EXE_NAME -Tag $env:RELEASE_TAG
+          ``````
+
+          **3. Verify cryptographic SLSA Build Provenance with GitHub CLI:**
+
+          ``````powershell
+          gh attestation verify $env:EXE_NAME --repo $repoSlug
+          ``````
+
+          ## Independent Trust Links
+
+          - **VirusTotal Report (EXE):** $vtUrl
+          - **GitHub Artifact Attestations:** $attestationsUrl
+          "@
+
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path "dist" "RELEASE_NOTES.md"), $notes + "`n", $utf8NoBom)
+          Write-Host "Generated dist/RELEASE_NOTES.md:"
+          Get-Content -Path (Join-Path "dist" "RELEASE_NOTES.md")
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.release_tag }}
           name: CiteLens ${{ steps.meta.outputs.release_tag }}
+          body_path: dist/RELEASE_NOTES.md
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
             dist/CiteLens-Windows-x64.exe
             dist/CiteLens-v${{ steps.meta.outputs.version }}-Windows-x64.zip
             dist/SHA256SUMS.txt
+            dist/verify-download.ps1

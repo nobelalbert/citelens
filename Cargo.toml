@@ -1,6 +1,6 @@
 [package]
 name = "citelens"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Fast pure-Rust Windows desktop app for scholarly question search, answer highlighting, bookmarking, and project-organized journal research."
 license = "MIT"
@@ -19,6 +19,9 @@ rfd = "0.15"
 open = "5"
 directories = "5"
 urlencoding = "2"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3

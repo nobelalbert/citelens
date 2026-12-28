@@ -1,0 +1,37 @@
+# Created for CiteLens Windows Package Manager (winget) submission
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+
+PackageIdentifier: nobelalbert.CiteLens
+PackageVersion: 1.1.0
+PackageLocale: en-US
+Publisher: nobelalbert
+PublisherUrl: https://github.com/nobelalbert
+PublisherSupportUrl: https://github.com/nobelalbert/citelens/issues
+PackageName: CiteLens
+PackageUrl: https://nobelalbert.github.io/citelens/
+License: MIT
+ShortDescription: Fast pure-Rust Windows desktop app for scholarly question search, answer highlighting, bookmarking, and project-organized journal research.
+Description: >-
+  CiteLens is a fast, native Windows desktop application written in Rust (egui/eframe)
+  for answering research questions with credible peer-reviewed journals from OpenAlex,
+  Crossref, Europe PMC/PubMed, and arXiv. It features automatic and manual answer
+  highlighting, citation bookmarks (APA/BibTeX/RIS), project categorization, Markdown
+  report export, Unpaywall legal Open Access discovery, institutional EZproxy/OpenURL
+  support, and local PDF/BibTeX/RIS import.
+Tags:
+- academic
+- bibliography
+- bibtex
+- citations
+- journals
+- open-access
+- pdf
+- research
+- rust
+- scholarly
+ReleaseNotesUrl: https://github.com/nobelalbert/citelens/releases/tag/v1.1.0
+Documentations:
+- DocumentLabel: Verification & Security Guide
+  DocumentUrl: https://github.com/nobelalbert/citelens/blob/main/docs/VERIFICATION.md
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

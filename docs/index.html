@@ -28,7 +28,7 @@
           <path d="M23.7 22.7L27 26" stroke="#38bdf8" stroke-width="2.4" stroke-linecap="round"/>
         </svg>
         <span class="brand-name">CiteLens</span>
-        <span class="badge badge-version" id="version-badge">v1.0.0</span>
+        <span class="badge badge-version" id="version-badge">v1.1.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary navigation">
@@ -36,12 +36,13 @@
         <a href="#preview">Preview</a>
         <a href="#sources">Sources</a>
         <a href="#download">Download</a>
+        <a href="#verify-download">Verify</a>
         <a href="#faq">FAQ</a>
       </nav>
 
       <div class="header-actions">
         <button type="button" id="theme-toggle" class="btn btn-ghost" aria-label="Toggle light or dark theme">Light</button>
-        <a class="btn btn-primary js-download-exe" href="https://github.com/nobelalbert/citelens/releases/download/v1.0.0/CiteLens-Windows-x64.exe" download>Download .exe</a>
+        <a class="btn btn-primary js-download-exe" href="https://github.com/nobelalbert/citelens/releases/download/v1.1.0/CiteLens-Windows-x64.exe" download>Download .exe</a>
       </div>
     </div>
   </header>
@@ -64,7 +65,7 @@
         </p>
 
         <div class="hero-cta">
-          <a class="btn btn-primary btn-lg js-download-exe" href="https://github.com/nobelalbert/citelens/releases/download/v1.0.0/CiteLens-Windows-x64.exe" download>
+          <a class="btn btn-primary btn-lg js-download-exe" href="https://github.com/nobelalbert/citelens/releases/download/v1.1.0/CiteLens-Windows-x64.exe" download>
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
               <polyline points="7 10 12 15 17 10"></polyline>
@@ -76,7 +77,7 @@
             </span>
           </a>
 
-          <a class="btn btn-secondary btn-lg js-download-zip" href="https://github.com/nobelalbert/citelens/releases/download/v1.0.0/CiteLens-v1.0.0-Windows-x64.zip" download>
+          <a class="btn btn-secondary btn-lg js-download-zip" href="https://github.com/nobelalbert/citelens/releases/download/v1.1.0/CiteLens-v1.1.0-Windows-x64.zip" download>
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 8v13H3V8"></path>
               <path d="M1 3h22v5H1z"></path>
@@ -112,6 +113,12 @@
           <li class="hero-spec-item">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
             <span>Bilingual EN + ID Context</span>
+          </li>
+          <li class="hero-spec-item">
+            <a href="#verify-download" class="hero-trust-pill">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><polyline points="9 12 11 14 15 10"></polyline></svg>
+              <span>SLSA Attested Build</span>
+            </a>
           </li>
         </ul>
       </div>
@@ -539,9 +546,9 @@
     <section class="download-section" id="download">
       <div class="container">
         <div class="section-header">
-          <span class="section-eyebrow">Download CiteLens v1.0.0</span>
+          <span class="section-eyebrow" id="download-version-eyebrow">Download CiteLens v1.1.0</span>
           <h2>Ready in seconds on Windows 10 &amp; 11</h2>
-          <p class="section-subtitle">Choose the standalone executable or portable ZIP archive, and verify integrity using the official SHA-256 checksums.</p>
+          <p class="section-subtitle">Choose the standalone executable or portable ZIP archive, and verify integrity using live SHA-256 digests and GitHub SLSA Build Provenance attestations.</p>
         </div>
 
         <div class="download-grid">
@@ -551,21 +558,21 @@
                 <span class="badge badge-recommended">Recommended</span>
                 <h3>Standalone Windows Executable</h3>
               </div>
-              <span class="download-size">7.86 MB</span>
+              <span class="download-size" id="card-exe-size">7.86 MB</span>
             </div>
-            <p class="download-desc">Single self-contained <code>CiteLens-Windows-x64.exe</code> binary for Windows 10 / 11 (64-bit x64). Double-click to launch immediately—no installer wizard required.</p>
+            <p class="download-desc">Single self-contained <code id="exe-card-filename">CiteLens-Windows-x64.exe</code> binary for Windows 10 / 11 (64-bit x64). Double-click to launch immediately—no installer wizard required.</p>
 
-            <a class="btn btn-primary btn-block js-download-exe" href="https://github.com/nobelalbert/citelens/releases/download/v1.0.0/CiteLens-Windows-x64.exe" download>
+            <a class="btn btn-primary btn-block js-download-exe" href="https://github.com/nobelalbert/citelens/releases/download/v1.1.0/CiteLens-Windows-x64.exe" download>
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
-              <span>Download CiteLens-Windows-x64.exe</span>
+              <span id="exe-download-btn-label">Download CiteLens-Windows-x64.exe</span>
             </a>
 
             <div class="checksum-box">
               <div class="checksum-header">
-                <span class="checksum-label">SHA-256 Checksum</span>
-                <button type="button" class="btn btn-sm btn-ghost js-copy-btn" data-copy-target="#exe-sha256">Copy SHA-256</button>
+                <span class="checksum-label">SHA-256 Checksum (Live)</span>
+                <button type="button" class="btn btn-sm btn-ghost js-copy-btn" data-copy-target="#exe-sha256" data-copy-toast="Copied .exe SHA-256 checksum">Copy SHA-256</button>
               </div>
-              <code id="exe-sha256">500e62058226f52e0e2af88d0d6a0a0b4fa42696314abe817aeec66fadc8329c</code>
+              <code id="exe-sha256">Syncing live SHA-256 from GitHub Releases (see SHA256SUMS.txt)</code>
             </div>
           </article>
 
@@ -575,29 +582,139 @@
                 <span class="badge">Portable Archive</span>
                 <h3>Portable ZIP Package</h3>
               </div>
-              <span class="download-size">3.69 MB</span>
+              <span class="download-size" id="card-zip-size">3.69 MB</span>
             </div>
-            <p class="download-desc">Compressed <code>CiteLens-v1.0.0-Windows-x64.zip</code> archive for USB drives, restricted downloads, or fast extraction on Windows 10 / 11 (64-bit x64).</p>
+            <p class="download-desc">Compressed <code id="zip-card-filename">CiteLens-v1.1.0-Windows-x64.zip</code> archive for USB drives, restricted downloads, or fast extraction on Windows 10 / 11 (64-bit x64).</p>
 
-            <a class="btn btn-secondary btn-block js-download-zip" href="https://github.com/nobelalbert/citelens/releases/download/v1.0.0/CiteLens-v1.0.0-Windows-x64.zip" download>
+            <a class="btn btn-secondary btn-block js-download-zip" href="https://github.com/nobelalbert/citelens/releases/download/v1.1.0/CiteLens-v1.1.0-Windows-x64.zip" download>
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8v13H3V8"></path><path d="M1 3h22v5H1z"></path><path d="M10 12h4"></path></svg>
-              <span>Download CiteLens-v1.0.0-Windows-x64.zip</span>
+              <span id="zip-download-btn-label">Download CiteLens-v1.1.0-Windows-x64.zip</span>
             </a>
 
             <div class="checksum-box">
               <div class="checksum-header">
-                <span class="checksum-label">SHA-256 Checksum</span>
-                <button type="button" class="btn btn-sm btn-ghost js-copy-btn" data-copy-target="#zip-sha256">Copy SHA-256</button>
+                <span class="checksum-label">SHA-256 Checksum (Live)</span>
+                <button type="button" class="btn btn-sm btn-ghost js-copy-btn" data-copy-target="#zip-sha256" data-copy-toast="Copied .zip SHA-256 checksum">Copy SHA-256</button>
               </div>
-              <code id="zip-sha256">82e18b1b3a606145a8a802dcf0d41f57c2bd0be6c46a78beddfa6e6467c42180</code>
+              <code id="zip-sha256">Syncing live SHA-256 from GitHub Releases (see SHA256SUMS.txt)</code>
             </div>
           </article>
         </div>
 
         <div class="release-links-bar">
-          <a href="https://github.com/nobelalbert/citelens/releases/download/v1.0.0/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">Download SHA256SUMS.txt</a>
+          <a class="js-download-sums" href="https://github.com/nobelalbert/citelens/releases/download/v1.1.0/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">Download SHA256SUMS.txt</a>
+          <span aria-hidden="true">&bull;</span>
+          <a class="js-download-verify-script" href="https://github.com/nobelalbert/citelens/releases/download/v1.1.0/verify-download.ps1" download>Download verify-download.ps1</a>
           <span aria-hidden="true">&bull;</span>
           <a href="https://github.com/nobelalbert/citelens/releases/latest" target="_blank" rel="noopener noreferrer">All Release Assets on GitHub</a>
+        </div>
+
+        <!-- Verified Build & Supply-Chain Trust Center -->
+        <div class="trust-center" id="verify-download" aria-labelledby="trust-center-heading">
+          <div class="trust-center-header">
+            <div class="trust-center-title-group">
+              <div class="trust-center-eyebrow">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><polyline points="9 12 11 14 15 10"></polyline></svg>
+                <span>Verification &amp; Provenance Center</span>
+              </div>
+              <h3 id="trust-center-heading">Verified Build &amp; Supply-Chain Trust</h3>
+              <p id="trust-signing-detail">SLSA Build Provenance Attested (Open-Source CI Build) — compiled transparently on GitHub Actions <code>windows-latest</code> and cryptographically linked to this public repository.</p>
+            </div>
+            <span class="trust-status-badge" id="trust-signing-badge">SLSA Build Provenance Attested (Open-Source CI Build)</span>
+          </div>
+
+          <div class="trust-pill-strip" aria-label="Release supply-chain trust properties">
+            <div class="trust-pill-card">
+              <div class="trust-pill-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><polyline points="9 12 11 14 15 10"></polyline></svg>
+              </div>
+              <div>
+                <strong>SLSA Build Provenance</strong>
+                <span>Cryptographically attested by GitHub Actions + Sigstore</span>
+              </div>
+            </div>
+
+            <div class="trust-pill-card">
+              <div class="trust-pill-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>
+              </div>
+              <div>
+                <strong>Reproducible Public CI</strong>
+                <span>Built transparently on <code>windows-latest</code>, never opaque local uploads</span>
+              </div>
+            </div>
+
+            <div class="trust-pill-card">
+              <div class="trust-pill-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"></rect><path d="M9 12l2 2 4-4"></path></svg>
+              </div>
+              <div>
+                <strong>Windows PE Verified Metadata</strong>
+                <span>Embedded <code>VERSIONINFO</code>, app icon &amp; <code>asInvoker</code> non-admin UAC manifest</span>
+              </div>
+            </div>
+
+            <div class="trust-pill-card">
+              <div class="trust-pill-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
+              </div>
+              <div>
+                <strong>Live SHA-256 + VirusTotal</strong>
+                <span>Synced automatically from the GitHub Releases API</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="verify-cmd-grid">
+            <div class="verify-cmd-card">
+              <div class="verify-cmd-header">
+                <div>
+                  <span class="verify-step-tag">Check 1</span>
+                  <h4>Verify SLSA Build Provenance <span class="verify-cmd-sub">(GitHub CLI / Sigstore)</span></h4>
+                </div>
+                <button type="button" class="btn btn-sm btn-ghost js-copy-btn" data-copy-target="#gh-attest-cmd" data-copy-toast="Copied SLSA attestation command">Copy</button>
+              </div>
+              <div class="code-box verify-code-box">
+                <pre><code id="gh-attest-cmd">gh attestation verify CiteLens-Windows-x64.exe --repo nobelalbert/citelens</code></pre>
+              </div>
+            </div>
+
+            <div class="verify-cmd-card">
+              <div class="verify-cmd-header">
+                <div>
+                  <span class="verify-step-tag">Check 2</span>
+                  <h4>Verify SHA-256 Integrity <span class="verify-cmd-sub">(Built-in Windows PowerShell)</span></h4>
+                </div>
+                <button type="button" class="btn btn-sm btn-ghost js-copy-btn" data-copy-target="#ps-verify-cmd" data-copy-toast="Copied PowerShell SHA-256 verify command">Copy</button>
+              </div>
+              <div class="code-box verify-code-box">
+                <pre><code id="ps-verify-cmd">(Get-FileHash .\CiteLens-Windows-x64.exe -Algorithm SHA256).Hash -ieq '&lt;SHA256-from-SHA256SUMS.txt&gt;'</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="trust-links-row" aria-label="Supply-chain verification resources">
+            <a class="trust-link-chip" href="https://github.com/nobelalbert/citelens/attestations" target="_blank" rel="noopener noreferrer">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
+              <span>View GitHub Attestations Ledger</span>
+            </a>
+            <a class="trust-link-chip" href="https://github.com/nobelalbert/citelens/actions/workflows/release.yml" target="_blank" rel="noopener noreferrer">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><polygon points="10 8 16 12 10 16 10 8"></polygon></svg>
+              <span>Inspect CI Build Logs</span>
+            </a>
+            <a class="trust-link-chip" id="virustotal-link" href="https://www.virustotal.com/gui/home/search" target="_blank" rel="noopener noreferrer">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+              <span>Check on VirusTotal</span>
+            </a>
+            <a class="trust-link-chip js-download-verify-script" href="https://github.com/nobelalbert/citelens/releases/download/v1.1.0/verify-download.ps1" download>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+              <span>Download verify-download.ps1</span>
+            </a>
+            <a class="trust-link-chip" href="https://github.com/nobelalbert/citelens/blob/main/docs/VERIFICATION.md" target="_blank" rel="noopener noreferrer">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
+              <span>Verification &amp; Code-Signing Guide</span>
+            </a>
+          </div>
         </div>
 
         <div class="build-source-panel">
@@ -606,7 +723,7 @@
               <h3>Prefer to build from source?</h3>
               <p>Compile directly from the public Rust repository using Cargo.</p>
             </div>
-            <button type="button" class="btn btn-sm btn-ghost js-copy-btn" data-copy-target="#build-source-cmd">Copy Command</button>
+            <button type="button" class="btn btn-sm btn-ghost js-copy-btn" data-copy-target="#build-source-cmd" data-copy-toast="Copied Cargo build command">Copy Command</button>
           </div>
           <div class="code-box">
             <pre><code id="build-source-cmd">git clone https://github.com/nobelalbert/citelens.git &amp;&amp; cd citelens &amp;&amp; cargo build --release</code></pre>
@@ -634,7 +751,7 @@
 
         <div class="smartscreen-note" role="note">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
-          <p><strong>Windows SmartScreen Note:</strong> Because CiteLens is a free, open-source project without a paid Authenticode certificate, Windows Defender SmartScreen may display <em>&ldquo;Windows protected your PC&rdquo;</em> on first launch. Click <strong>More info &rarr; Run anyway</strong>, verify the SHA-256 checksum above, or inspect and build the source code yourself.</p>
+          <p><strong>Windows SmartScreen &amp; Code-Signing Transparency:</strong> Every CiteLens release ships with GitHub <strong>SLSA Build Provenance</strong> attestations, embedded Windows PE metadata (<code>VERSIONINFO</code>, icon, and <code>asInvoker</code> non-admin UAC manifest), and live SHA-256 verification above. However, until a CA-issued Authenticode certificate (such as SignPath OSS or Azure Trusted Signing) is attached, Windows Defender SmartScreen may still show <em>&ldquo;Windows protected your PC&rdquo;</em> on first launch. Verify the binary with the commands above, click <strong>More info &rarr; Run anyway</strong>, or read our <a href="https://github.com/nobelalbert/citelens/blob/main/docs/VERIFICATION.md" target="_blank" rel="noopener noreferrer">Verification &amp; Code-Signing Guide</a>.</p>
         </div>
       </div>
     </section>
@@ -663,9 +780,9 @@
           </details>
 
           <details class="faq-item">
-            <summary>Does Windows SmartScreen show a warning on unsigned open-source .exe files?</summary>
+            <summary>Does Windows SmartScreen show a warning, and how can I verify the build?</summary>
             <div class="faq-answer">
-              <p>Yes, Windows SmartScreen routinely flags newly released unsigned open-source binaries until they build reputation. You can verify the file&rsquo;s SHA-256 hash against our published <code>SHA256SUMS.txt</code>, click <strong>More info &rarr; Run anyway</strong>, or compile CiteLens directly from the open GitHub repository with <code>cargo build --release</code>.</p>
+              <p>Every CiteLens release is built publicly on GitHub Actions with <strong>SLSA Build Provenance</strong> attestations (Sigstore), embedded Windows PE metadata (<code>VERSIONINFO</code>, app icon, and <code>asInvoker</code> non-admin UAC manifest), and live SHA-256 verification. Even with full provenance, Windows Defender SmartScreen may still prompt on first launch until a CA-issued Authenticode certificate (such as SignPath OSS or Azure Trusted Signing) is attached. You can verify the executable cryptographically via <code>gh attestation verify</code>, check its SHA-256 hash in PowerShell or with <code>verify-download.ps1</code>, review our <a href="https://github.com/nobelalbert/citelens/blob/main/docs/VERIFICATION.md" target="_blank" rel="noopener noreferrer">Verification &amp; Code-Signing Guide</a>, or compile directly from source with <code>cargo build --release</code>.</p>
             </div>
           </details>
 
@@ -705,13 +822,14 @@
 
       <div class="footer-links">
         <a href="https://github.com/nobelalbert/citelens" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
-        <a href="https://github.com/nobelalbert/citelens/releases/latest" target="_blank" rel="noopener noreferrer">Latest Release (v1.0.0)</a>
-        <a href="https://github.com/nobelalbert/citelens/releases/download/v1.0.0/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA256SUMS.txt</a>
+        <a class="js-version-text" href="https://github.com/nobelalbert/citelens/releases/latest" target="_blank" rel="noopener noreferrer">Latest Release (v1.1.0)</a>
+        <a class="js-download-sums" href="https://github.com/nobelalbert/citelens/releases/download/v1.1.0/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA256SUMS.txt</a>
+        <a href="https://github.com/nobelalbert/citelens/attestations" target="_blank" rel="noopener noreferrer">SLSA Attestations</a>
         <a href="#top">Back to top</a>
       </div>
     </div>
     <div class="container footer-bottom">
-      <p>CiteLens v1.0.0 &bull; Pure-Rust Windows Desktop Application &bull; Windows 10 / 11 (64-bit x64)</p>
+      <p class="js-version-text">CiteLens v1.1.0 &bull; Pure-Rust Windows Desktop Application &bull; Windows 10 / 11 (64-bit x64)</p>
     </div>
   </footer>
 
